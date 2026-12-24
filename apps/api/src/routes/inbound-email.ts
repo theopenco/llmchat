@@ -5,8 +5,9 @@ import PostalMime from "postal-mime";
 import { db } from "@/lib/db";
 import { DuplicateMessageError, insertMessage } from "@/lib/messages";
 import { bareMessageId, escapeHtml, sendEmail } from "@/lib/email";
-import { inboundMessageRowId, sendOnce } from "@/lib/inbound-once";
+import { sendOnce } from "@/lib/inbound-once";
 import { captureEvent, captureInBackground } from "@/lib/posthog";
+import { stableRowId } from "@/lib/stable-id";
 import { verifySvixSignature } from "@/lib/svix";
 
 import { message } from "@llmchat/db";
@@ -290,7 +291,7 @@ async function threadReply(
 	}
 	try {
 		await insertMessage(env, {
-			...(onceId ? { id: await inboundMessageRowId(proj.id, onceId) } : {}),
+			...(onceId ? { id: await stableRowId("inbound", proj.id, onceId) } : {}),
 			conversationId: conv.id,
 			role: "user",
 			content,

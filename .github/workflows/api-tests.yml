@@ -38,3 +38,6 @@ jobs:
 
       - name: Test
         run: pnpm --filter @llmchat/api test
+
+      - name: Test the dashboard
+        run: pnpm --filter @llmchat/dashboard test

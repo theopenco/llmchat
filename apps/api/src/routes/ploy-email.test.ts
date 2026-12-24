@@ -1,4 +1,5 @@
-// Both ways in for inbound email (Resend's webhook, Ploy's email() handler)
+// Both ways in for inbound email (Resend's webhook, Ploy's email() handler) and
+// the operator's reply, through the real handlers and
 // against a REAL sqlite DB over the actual migrations: the once-only check and
 // the conversation lookups are SQL, so mocks would prove nothing.
 
@@ -10,10 +11,25 @@ import { db } from "@/lib/db";
 import { sendEmail } from "@/lib/email";
 import { applyMigrations, makeProxy } from "@/test/sqlite-rig";
 
+import { conversations } from "./conversations";
 import { handlePloyEmail, inboundEmail } from "./inbound-email";
+import { widgetMessages } from "./widget-messages";
 
 import type { Env } from "@/env";
 
+// The operator's session: always u1. Membership comes from the real table.
+vi.mock("@/auth", () => ({
+	createAuth: () => ({
+		api: {
+			getSession: async ({ returnHeaders }: { returnHeaders?: boolean }) => {
+				const session = { user: { id: "u1" } };
+				return returnHeaders
+					? { headers: new Headers(), response: session }
+					: session;
+			},
+		},
+	}),
+}));
 vi.mock("@/lib/db", () => ({ db: vi.fn() }));
 vi.mock("@/lib/posthog", () => ({
 	captureEvent: vi.fn(async () => {}),
@@ -29,15 +45,33 @@ const ID = "<in-1@visitor.example>";
 const SECRET = `whsec_${btoa("inbound-webhook-signing-key-0001")}`;
 
 let sqlite: DatabaseSync;
+/** The api's environment, the same for both providers. */
+let shared: Env;
 /** Who got a copy, from either provider, in order. */
 let delivered: string[];
 /** Recipients Resend's send API refuses. */
 let refused: Set<string>;
 let resendDown: boolean;
 
+/** Long enough for the other provider's delivery to run in between. */
+const networkDelay = () => new Promise((r) => setTimeout(r, 15));
+
 function makeEnv(vars: Record<string, string> = { SUPPORT_FORWARD_TO: TEAM }) {
+	const store = new Map<string, string>();
 	return {
+		STATE: {
+			get: async (key: string) => {
+				const value = store.get(key) ?? null;
+				await networkDelay();
+				return value;
+			},
+			set: async (key: string, value: string) => {
+				await networkDelay();
+				store.set(key, value);
+			},
+		},
 		vars: {
+			INBOUND_EMAIL_DOMAIN: "clankersupport.com",
 			RESEND_API_KEY: "re_test",
 			RESEND_FROM_EMAIL: "noreply@clankersupport.com",
 			RESEND_INBOUND_WEBHOOK_SECRET: SECRET,
@@ -53,6 +87,8 @@ interface Mail {
 	inReplyTo?: string;
 	from?: string;
 	subject?: string;
+	/** Resend also lists the Message-ID under `headers`. */
+	idInHeaders?: boolean;
 }
 
 function ployMessage({
@@ -85,20 +121,31 @@ function ployMessage({
 		rawSize: mime.length,
 		setReject: vi.fn(),
 		forward: vi.fn(async (rcpt: string) => {
+			await networkDelay();
 			delivered.push(rcpt);
 		}),
 		reply: vi.fn(),
 	} satisfies PloyEmailMessage;
 }
 
-const viaPloy = (mail: Mail = {}, env = makeEnv()) =>
+const viaPloy = (mail: Mail = {}, env = shared) =>
 	handlePloyEmail(ployMessage(mail), env, { waitUntil: vi.fn() });
 
-/** The documented Resend flow: a webhook with metadata, then the email itself
- * from the API, with the Message-ID in `message_id` and not in `headers`. */
+/**
+ * Resend's flow: a webhook with metadata, then the email itself from the API.
+ * The Message-ID is in `message_id`, with angle brackets, as in Resend's real
+ * answer for a mail we sent through Ploy to both providers (24 Dec 2026), and
+ * not in `headers`, as in Resend's documentation.
+ */
 async function viaResend(
-	{ to = SUPPORT, id = ID, text = "Still waiting", inReplyTo }: Mail = {},
-	env = makeEnv(),
+	{
+		to = SUPPORT,
+		id = ID,
+		text = "Still waiting",
+		inReplyTo,
+		idInHeaders,
+	}: Mail = {},
+	env = shared,
 ) {
 	const meta = {
 		to: [to],
@@ -110,7 +157,11 @@ async function viaResend(
 	stored = {
 		...meta,
 		text,
-		headers: inReplyTo ? { "in-reply-to": inReplyTo } : {},
+		headers: {
+			from: meta.from,
+			...(inReplyTo ? { "in-reply-to": inReplyTo } : {}),
+			...(idInHeaders ? { "message-id": id } : {}),
+		},
 	};
 	const body = JSON.stringify({
 		type: "email.received",
@@ -145,6 +196,28 @@ async function viaResend(
 }
 let stored: Record<string, unknown>;
 
+/** The user messages the operator and the visitor see for a conversation. */
+async function shown(conversationId: string, clientId: string) {
+	const env = makeEnv();
+	const inbox = await conversations.request(
+		`/projects/p1/conversations/${conversationId}`,
+		{ headers: { "x-workspace-id": "w1" } },
+		env,
+	);
+	const widget = await widgetMessages.request(
+		`/messages?projectKey=pk1&clientId=${clientId}`,
+		{},
+		env,
+	);
+	const texts = async (res: Response) =>
+		(
+			(await res.json()) as { messages: { role: string; content: string }[] }
+		).messages
+			.filter((m) => m.role === "user")
+			.map((m) => m.content);
+	return { inbox: await texts(inbox), widget: await texts(widget) };
+}
+
 const messagesOf = (conversationId: string) =>
 	sqlite
 		.prepare(
@@ -161,6 +234,7 @@ beforeEach(() => {
 	sqlite.exec(`
 		INSERT INTO user (id,name,email) VALUES ('u1','U','u1@x.io');
 		INSERT INTO workspace (id,name,owner_id) VALUES ('w1','W','u1');
+		INSERT INTO member (id,workspace_id,user_id,role) VALUES ('mb1','w1','u1','owner');
 		INSERT INTO project (id,workspace_id,name,public_key,inbound_email_local) VALUES ('p1','w1','P','pk1','in1');
 		INSERT INTO conversation (id,project_id,client_id,email,updated_at) VALUES
 			('old','p1','cl-1','visitor@example.org',100),
@@ -171,6 +245,7 @@ beforeEach(() => {
 	vi.mocked(db).mockReturnValue(
 		makeProxy(sqlite) as unknown as ReturnType<typeof db>,
 	);
+	shared = makeEnv();
 	delivered = [];
 	refused = new Set();
 	resendDown = false;
@@ -183,8 +258,7 @@ beforeEach(() => {
 					: Response.json(stored);
 			}
 			const { to } = JSON.parse(init!.body as string) as { to: string };
-			// Let the other delivery run in between, like the network does.
-			await new Promise((r) => setTimeout(r, 1));
+			await networkDelay();
 			if (refused.has(to)) {
 				return new Response("refused", { status: 500 });
 			}
@@ -214,19 +288,21 @@ describe("team mail through both providers", () => {
 	});
 
 	it("reaches each inbox once when both arrive at the same moment", async () => {
-		await Promise.allSettled([viaResend(), viaPloy()]);
+		const mail = { idInHeaders: true };
+		await Promise.allSettled([viaResend(mail), viaPloy(mail)]);
 		// The one that came second was told to try again.
-		expect((await viaResend()).status).toBe(200);
+		expect((await viaResend(mail)).status).toBe(200);
 		await viaPloy();
 		expect(delivered.sort()).toEqual(EVERYONE);
 	});
 
 	it("is not lost when Resend cannot send: Ploy's copy goes out", async () => {
 		refused = new Set([TEAM]);
-		expect((await viaResend()).status).toBe(503);
+		const res = await viaResend({ idInHeaders: true });
 		expect(delivered.sort()).toEqual(COPIES);
 		await viaPloy();
 		expect(delivered.sort()).toEqual(EVERYONE);
+		expect(res.status).toBe(503);
 	});
 
 	it("leaves the email to Ploy when Resend cannot load its body", async () => {
@@ -239,7 +315,7 @@ describe("team mail through both providers", () => {
 		vi.useFakeTimers({ toFake: ["Date"] });
 		const stopped = ployMessage();
 		stopped.forward.mockReturnValue(new Promise(() => {}));
-		void handlePloyEmail(stopped, makeEnv(), { waitUntil: vi.fn() });
+		void handlePloyEmail(stopped, shared, { waitUntil: vi.fn() });
 		await vi.waitFor(() => expect(stopped.forward).toHaveBeenCalled());
 
 		// Ploy's second attempt still finds the claim, its third takes over.
@@ -281,7 +357,7 @@ describe("team mail through Ploy", () => {
 		const message = ployMessage();
 		message.forward.mockRejectedValueOnce(limit);
 		await expect(
-			handlePloyEmail(message, makeEnv(), { waitUntil: vi.fn() }),
+			handlePloyEmail(message, shared, { waitUntil: vi.fn() }),
 		).rejects.toBe(limit);
 		expect(delivered.sort()).toEqual(COPIES);
 		await viaPloy();
@@ -325,9 +401,9 @@ describe("the team's answer to a forwarded mail", () => {
 
 describe("a visitor's reply through both providers", () => {
 	it.each(["resend", "ploy", "both"])(
-		"is stored once, first: %s",
+		"is stored and shown once, first: %s",
 		async (first) => {
-			const mail = { to: REPLY };
+			const mail = { to: REPLY, idInHeaders: first === "both" };
 			if (first === "both") {
 				const [res] = await Promise.all([viaResend(mail), viaPloy(mail)]);
 				expect(res.status).toBe(200);
@@ -339,6 +415,10 @@ describe("a visitor's reply through both providers", () => {
 				expect((await viaResend(mail)).status).toBe(200);
 			}
 			expect(messagesOf("new")).toEqual(["Still waiting"]);
+			expect(await shown("new", "cl-2")).toEqual({
+				inbox: ["Still waiting"],
+				widget: ["Still waiting"],
+			});
 			expect(delivered).toEqual([]);
 			expect(
 				sqlite
@@ -347,6 +427,16 @@ describe("a visitor's reply through both providers", () => {
 			).toEqual({ message_count: 1 });
 		},
 	);
+
+	it("is stored by a retry after a run that was stopped halfway", async () => {
+		vi.mocked(db).mockReturnValueOnce({
+			query: { project: { findFirst: () => new Promise(() => {}) } },
+		} as unknown as ReturnType<typeof db>);
+		void viaPloy({ to: REPLY });
+		await vi.waitFor(() => expect(db).toHaveBeenCalled());
+		await viaPloy({ to: REPLY });
+		expect(messagesOf("new")).toEqual(["Still waiting"]);
+	});
 
 	it("goes to the conversation it answers, not the newest one", async () => {
 		const mail = {
@@ -364,6 +454,79 @@ describe("a visitor's reply through both providers", () => {
 		const message = ployMessage({ to: REPLY });
 		await handlePloyEmail(message, makeEnv(), { waitUntil: vi.fn() });
 		expect(message.setReject).toHaveBeenCalledWith("conversation not found");
+	});
+});
+
+describe("an operator's reply Ploy refuses to email", () => {
+	const refusal = (code: string) =>
+		Object.assign(new Error(code), { name: "EmailError", code });
+	const reply = async (env: Env, content: string, replyId?: string) => {
+		const res = await conversations.request(
+			"/projects/p1/conversations/new/reply",
+			{
+				method: "POST",
+				headers: { "x-workspace-id": "w1", "content-type": "application/json" },
+				body: JSON.stringify({ content, replyId }),
+			},
+			env,
+		);
+		return { status: res.status, body: await res.json() };
+	};
+	const replies = () =>
+		sqlite
+			.prepare(
+				"SELECT content FROM message WHERE conversation_id = 'new' AND role = 'admin' ORDER BY sequence",
+			)
+			.all()
+			.map((r) => (r as { content: string }).content);
+	const withPloy = (send: () => Promise<unknown>) => {
+		const env = makeEnv({ EMAIL_PROVIDER: "ploy" });
+		env.EMAIL = { send } as unknown as EmailBinding;
+		return env;
+	};
+
+	it("says why for the 11th email in an hour, and keeps the reply once", async () => {
+		let sent = 0;
+		const env = withPloy(async () => {
+			if (sent === 10) {
+				throw refusal("recipient_rate_limited");
+			}
+			sent += 1;
+			return { id: `e${sent}`, messageId: `<e${sent}@email.amazonses.com>` };
+		});
+		for (let i = 1; i <= 10; i++) {
+			expect((await reply(env, `Reply ${i}`)).body).toEqual({
+				ok: true,
+				emailSent: true,
+			});
+		}
+		const id = crypto.randomUUID();
+		expect(await reply(env, "Reply 11", id)).toEqual({
+			status: 200,
+			body: {
+				ok: true,
+				emailSent: false,
+				emailError: "recipient_rate_limited",
+			},
+		});
+		expect((await reply(env, "Reply 11", id)).body).toEqual({
+			ok: true,
+			repeated: true,
+		});
+		expect(replies()).toEqual(
+			Array.from({ length: 11 }, (_, i) => `Reply ${i + 1}`),
+		);
+	});
+
+	it("says why for an address that bounced", async () => {
+		const env = withPloy(async () => {
+			throw refusal("recipient_suppressed");
+		});
+		expect(await reply(env, "Hello")).toEqual({
+			status: 200,
+			body: { ok: true, emailSent: false, emailError: "recipient_suppressed" },
+		});
+		expect(replies()).toEqual(["Hello"]);
 	});
 });
 

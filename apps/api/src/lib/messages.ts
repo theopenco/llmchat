@@ -24,8 +24,8 @@ export async function setEmailMessageId(
 export class DuplicateMessageError extends Error {}
 
 export interface InsertMessageInput {
-	/** Only for messages that can be delivered twice (inbound email): a second
-	 * insert with the same id throws DuplicateMessageError. */
+	/** Only for messages that can arrive twice (inbound email, a repeated reply
+	 * request), from stableRowId: the second insert throws DuplicateMessageError. */
 	id?: string;
 	conversationId: string;
 	role: MessageRow["role"];

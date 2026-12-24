@@ -4,6 +4,8 @@ export interface ReplyResult {
 	ok: true;
 	emailSent?: boolean;
 	emailError?: string;
+	/** This reply was stored by an earlier request that got no answer. */
+	repeated?: boolean;
 }
 
 const EMAIL_ERRORS: Record<string, string> = {

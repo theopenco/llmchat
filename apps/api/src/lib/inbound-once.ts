@@ -1,6 +1,7 @@
 import { and, eq, inboundForward, isNull, lt } from "@llmchat/db";
 
 import { db } from "@/lib/db";
+import { sha256Hex } from "@/lib/stable-id";
 
 import type { Env } from "@/env";
 
@@ -10,29 +11,6 @@ import type { Env } from "@/env";
 const CLAIM_SECONDS = 120;
 
 export type OnceResult = { ok: true } | { ok: false; error: unknown };
-
-async function sha256Hex(value: string) {
-	const digest = await crypto.subtle.digest(
-		"SHA-256",
-		new TextEncoder().encode(value),
-	);
-	return [...new Uint8Array(digest)]
-		.map((b) => b.toString(16).padStart(2, "0"))
-		.join("");
-}
-
-/** The id of the chat message an inbound email becomes. The same email always
- * gives the same id, so the primary key refuses to store it twice. */
-export async function inboundMessageRowId(projectId: string, emailId: string) {
-	const hex = await sha256Hex(`message\n${projectId}\n${emailId}`);
-	return [
-		hex.slice(0, 8),
-		hex.slice(8, 12),
-		hex.slice(12, 16),
-		hex.slice(16, 20),
-		hex.slice(20, 32),
-	].join("-");
-}
 
 type Claim = { state: "claimed" | "done" | "busy" };
 
@@ -80,7 +58,7 @@ export async function sendOnce(
 	const now = new Date(Math.floor(Date.now() / 1000) * 1000);
 	let id: string | null = null;
 	if (emailId) {
-		const key = await sha256Hex(`forward\n${emailId}\n${recipient}`);
+		const key = await sha256Hex("forward", emailId, recipient);
 		try {
 			const { state } = await claim(env, key, now);
 			if (state === "done") {

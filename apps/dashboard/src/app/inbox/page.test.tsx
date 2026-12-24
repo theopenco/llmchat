@@ -398,6 +398,42 @@ describe("InboxPage — a reply whose email was refused", () => {
 	});
 });
 
+describe("InboxPage — sending a reply again after an error", () => {
+	it("keeps the draft's id, so the api can store it once", async () => {
+		const answer = vi.mocked(api).getMockImplementation()!;
+		const sent: { content: string; replyId: string }[] = [];
+		vi.mocked(api).mockImplementation(async (path, opts) => {
+			if (!path.endsWith("/reply")) return answer(path, opts);
+			sent.push(opts!.body as (typeof sent)[number]);
+			if (sent.length === 1) throw new Error("connection lost");
+			return sent.length === 2 ? { ok: true, repeated: true } : { ok: true };
+		});
+		const user = userEvent.setup();
+		renderInbox();
+		await user.click(await screen.findByText("Bob"));
+		const box = await screen.findByPlaceholderText(/^reply/i);
+		const send = () => user.click(screen.getByRole("button", { name: /^send/i }));
+		await user.type(box, "On it");
+		await send();
+		await waitFor(() => expect(toast.error).toHaveBeenCalled());
+		expect(box).toHaveValue("On it");
+		await send();
+		await waitFor(() =>
+			expect(toast.warning).toHaveBeenCalledWith(
+				"This reply was already saved",
+				expect.anything(),
+			),
+		);
+		expect(sent[1]).toEqual(sent[0]);
+
+		// The same words as a new reply are a new reply.
+		await user.type(box, "On it");
+		await send();
+		await waitFor(() => expect(sent).toHaveLength(3));
+		expect(sent[2]!.replyId).not.toBe(sent[0]!.replyId);
+	});
+});
+
 describe("InboxPage — internal-note mode routes to the notes endpoint, never /reply", () => {
 	// THE S1 hazard test: if the composer's note mode ever fell through to the
 	// reply mutation, the note would hit /reply — which emails the visitor when

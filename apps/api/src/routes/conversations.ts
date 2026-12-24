@@ -11,7 +11,11 @@ import { decodeCursor, encodeCursor } from "@/lib/cursor";
 import { db } from "@/lib/db";
 import { rateLimit } from "@/lib/kv";
 import { generateSuggestion, resolveServableModel } from "@/lib/llm";
-import { insertMessage, setEmailMessageId } from "@/lib/messages";
+import {
+	DuplicateMessageError,
+	insertMessage,
+	setEmailMessageId,
+} from "@/lib/messages";
 import {
 	buildReplyToAddress,
 	emailErrorCode,
@@ -26,6 +30,7 @@ import {
 	includesCI,
 	likeContains,
 } from "@/lib/search";
+import { stableRowId } from "@/lib/stable-id";
 import { TAG_NAME_MAX, findOrCreateTag } from "@/lib/tags";
 import {
 	requireRole,
@@ -58,6 +63,7 @@ import { ANALYTICS_EVENTS, isPaidPlan, RECAP_ROLES } from "@llmchat/shared";
 
 import type { AppContext } from "@/env";
 import type { SentEmail } from "@/lib/email";
+import type { MessageRow } from "@/lib/messages";
 
 /** A tag as attached to a conversation in list responses. */
 type ConversationTagView = { id: string; name: string; color: string | null };
@@ -676,11 +682,16 @@ export const conversations = new Hono<AppContext>()
 		"/projects/:projectId/conversations/:id/reply",
 		zValidator(
 			"json",
-			z.object({ content: z.string().min(1).max(MESSAGE_CONTENT_MAX) }),
+			z.object({
+				content: z.string().min(1).max(MESSAGE_CONTENT_MAX),
+				// Same value when the client sends the same reply again because it got
+				// no answer; the reply is then stored once.
+				replyId: z.uuid().optional(),
+			}),
 		),
 		async (c) => {
 			const { projectId, id } = c.req.param();
-			const { content } = c.req.valid("json");
+			const { content, replyId } = c.req.valid("json");
 			const userId = c.get("userId");
 			const workspaceId = c.get("workspaceId");
 
@@ -701,13 +712,24 @@ export const conversations = new Hono<AppContext>()
 
 			const messageId = `${crypto.randomUUID()}@${c.env.vars.INBOUND_EMAIL_DOMAIN}`;
 
-			const { row } = await insertMessage(c.env, {
-				conversationId: conv.id,
-				role: "admin",
-				content,
-				authorUserId: userId,
-				emailMessageId: messageId,
-			});
+			let row: MessageRow;
+			try {
+				({ row } = await insertMessage(c.env, {
+					...(replyId
+						? { id: await stableRowId("reply", conv.id, userId, replyId) }
+						: {}),
+					conversationId: conv.id,
+					role: "admin",
+					content,
+					authorUserId: userId,
+					emailMessageId: messageId,
+				}));
+			} catch (err) {
+				if (err instanceof DuplicateMessageError) {
+					return c.json({ ok: true, repeated: true });
+				}
+				throw err;
+			}
 
 			// Claim-on-reply (#96 R4/A2): the first reply to an UNASSIGNED
 			// conversation assigns the replier — AFTER the successful message insert
