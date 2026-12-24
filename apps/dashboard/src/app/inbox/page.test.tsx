@@ -412,7 +412,8 @@ describe("InboxPage — sending a reply again after an error", () => {
 		renderInbox();
 		await user.click(await screen.findByText("Bob"));
 		const box = await screen.findByPlaceholderText(/^reply/i);
-		const send = () => user.click(screen.getByRole("button", { name: /^send/i }));
+		const send = () =>
+			user.click(screen.getByRole("button", { name: /^send/i }));
 		await user.type(box, "On it");
 		await send();
 		await waitFor(() => expect(toast.error).toHaveBeenCalled());
