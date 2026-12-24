@@ -7,6 +7,19 @@ import type { Env } from "@/env";
 
 export type MessageRow = typeof message.$inferSelect;
 
+/** Store the Message-ID the mail provider chose, so a reply to that email finds
+ * its conversation through In-Reply-To. */
+export async function setEmailMessageId(
+	env: Env,
+	id: string,
+	emailMessageId: string,
+) {
+	await db(env)
+		.update(message)
+		.set({ emailMessageId })
+		.where(eq(message.id, id));
+}
+
 export interface InsertMessageInput {
 	conversationId: string;
 	role: MessageRow["role"];

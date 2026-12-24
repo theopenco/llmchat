@@ -14,7 +14,49 @@ export interface SendArgs {
 	sensitive?: boolean;
 }
 
-export async function sendEmail(env: Env, args: SendArgs) {
+export interface SentEmail {
+	id: string;
+	/** Message-ID the recipient sees, without angle brackets. Only set when the
+	 * provider chose it (Ploy Email); callers then store it for threading. */
+	messageId?: string;
+}
+
+/** Remove the angle brackets of a Message-ID header value. */
+export function bareMessageId(value: string) {
+	return value.replace(/[<>]/g, "").trim();
+}
+
+/** Send through the Ploy `email:` binding. Ploy sets the Message-ID itself and
+ * refuses a caller-supplied one, so that header is dropped here. */
+async function sendWithPloy(
+	email: EmailBinding,
+	args: SendArgs,
+): Promise<SentEmail> {
+	const headers = Object.fromEntries(
+		Object.entries(args.headers ?? {}).filter(
+			([name]) => name.toLowerCase() !== "message-id",
+		),
+	);
+	const sent = await email.send({
+		to: args.to,
+		subject: args.subject,
+		html: args.html,
+		text: args.text,
+		replyTo: args.replyTo,
+		headers,
+	});
+	return { id: sent.id, messageId: bareMessageId(sent.messageId) };
+}
+
+export async function sendEmail(env: Env, args: SendArgs): Promise<SentEmail> {
+	if (env.vars.EMAIL_PROVIDER === "ploy") {
+		if (!env.EMAIL) {
+			throw new Error(
+				"EMAIL_PROVIDER is ploy but the EMAIL binding is missing",
+			);
+		}
+		return await sendWithPloy(env.EMAIL, args);
+	}
 	if (!env.vars.RESEND_API_KEY) {
 		console.log("[email] RESEND_API_KEY not set — logging instead of sending");
 		console.log(`[email] to: ${args.to}`);

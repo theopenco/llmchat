@@ -11,7 +11,7 @@ import { decodeCursor, encodeCursor } from "@/lib/cursor";
 import { db } from "@/lib/db";
 import { rateLimit } from "@/lib/kv";
 import { generateSuggestion, resolveServableModel } from "@/lib/llm";
-import { insertMessage } from "@/lib/messages";
+import { insertMessage, setEmailMessageId } from "@/lib/messages";
 import { buildReplyToAddress, escapeHtml, sendEmail } from "@/lib/email";
 import { resolveAccess } from "@/lib/plan";
 import { captureEvent } from "@/lib/posthog";
@@ -695,7 +695,7 @@ export const conversations = new Hono<AppContext>()
 
 			const messageId = `${crypto.randomUUID()}@${c.env.vars.INBOUND_EMAIL_DOMAIN}`;
 
-			await insertMessage(c.env, {
+			const { row } = await insertMessage(c.env, {
 				conversationId: conv.id,
 				role: "admin",
 				content,
@@ -736,7 +736,7 @@ export const conversations = new Hono<AppContext>()
 			}
 
 			if (conv.email) {
-				await sendEmail(c.env, {
+				const sent = await sendEmail(c.env, {
 					to: conv.email,
 					subject: `Re: your support conversation`,
 					html: `<p>${escapeHtml(content)}</p>`,
@@ -744,6 +744,15 @@ export const conversations = new Hono<AppContext>()
 					replyTo: buildReplyToAddress(c.env, proj.inboundEmailLocal),
 					headers: { "Message-ID": `<${messageId}>` },
 				});
+				if (sent.messageId) {
+					try {
+						await setEmailMessageId(c.env, row.id, sent.messageId);
+					} catch (err) {
+						// The email is out: failing now would make the operator send it
+						// twice. Replies still match by sender address.
+						console.error("reply: storing the Message-ID failed", err);
+					}
+				}
 			}
 
 			return c.json({ ok: true });

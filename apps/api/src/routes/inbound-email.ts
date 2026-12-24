@@ -1,15 +1,18 @@
 import { Hono } from "hono";
 
+import PostalMime from "postal-mime";
+
 import { db } from "@/lib/db";
 import { insertMessage } from "@/lib/messages";
-import { escapeHtml, sendEmail } from "@/lib/email";
-import { captureInBackground } from "@/lib/posthog";
+import { bareMessageId, escapeHtml, sendEmail } from "@/lib/email";
+import { captureEvent, captureInBackground } from "@/lib/posthog";
 import { verifySvixSignature } from "@/lib/svix";
 
 import { message } from "@llmchat/db";
 import { ANALYTICS_EVENTS } from "@llmchat/shared";
 
 import type { AppContext, Env } from "@/env";
+import type { CaptureInput } from "@/lib/posthog";
 
 // Stopgap shared inbox: until a real team mailbox exists, mail the inbound
 // domain receives for ANY team address — every local part that is not a
@@ -167,6 +170,226 @@ async function fetchReceivedEmail(
 	}
 }
 
+type InboundKind = "forward" | "thread";
+
+/** While mail moves from Resend to Ploy Email, both can receive the same
+ * message (they share one Amazon mail host). This is how long a handled
+ * Message-ID is remembered. Only active once SUPPORT_FORWARD_TO is set, which
+ * is what turns receiving through Ploy on. */
+const INBOUND_CLAIM_SECONDS = 7 * 24 * 60 * 60;
+
+function inboundClaimKey(kind: InboundKind, email: InboundEmail) {
+	const id = getHeader(email.headers, "Message-ID");
+	return id ? `inbound:${kind}:${bareMessageId(id)}` : null;
+}
+
+/** True when this message was not handled yet, and marks it as handled. Fails
+ * open: a double is better than a lost customer email. */
+async function claimInbound(env: Env, kind: InboundKind, email: InboundEmail) {
+	const key = env.vars.SUPPORT_FORWARD_TO ? inboundClaimKey(kind, email) : null;
+	if (!key) {
+		return true;
+	}
+	const now = Math.floor(Date.now() / 1000);
+	try {
+		const until = Number(await env.STATE.get(key));
+		if (until > now) {
+			return false;
+		}
+		await env.STATE.set(key, String(now + INBOUND_CLAIM_SECONDS));
+	} catch (err) {
+		console.error("[inbound-email] state store unavailable, not deduping", err);
+	}
+	return true;
+}
+
+/** Undo a claim after a failure, so a retry is handled again. */
+async function releaseInbound(
+	env: Env,
+	kind: InboundKind,
+	email: InboundEmail,
+) {
+	const key = env.vars.SUPPORT_FORWARD_TO ? inboundClaimKey(kind, email) : null;
+	if (!key) {
+		return;
+	}
+	try {
+		await env.STATE.set(key, "0");
+	} catch (err) {
+		console.error("[inbound-email] releasing the claim failed", err);
+	}
+}
+
+type ThreadResult =
+	| { ok: true; event: CaptureInput | null }
+	| { ok: false; error: string; status: 400 | 404 };
+
+/** Add an email sent to a reply+ address to its conversation. */
+async function threadReply(
+	env: Env,
+	email: InboundEmail,
+): Promise<ThreadResult> {
+	const localPart = recipientAddresses(email)
+		.map(parseInboundLocal)
+		.find((v): v is string => v !== null);
+	if (!localPart) {
+		return { ok: false, error: "no matching local part", status: 400 };
+	}
+	const fromAddress = parseFromAddress(email.from);
+	if (!fromAddress) {
+		console.warn("[inbound-email] no sender address; from=", email.from);
+		return { ok: false, error: "no sender address", status: 400 };
+	}
+	const proj = await db(env).query.project.findFirst({
+		where: (pt, { eq: e }) => e(pt.inboundEmailLocal, localPart),
+	});
+	if (!proj) {
+		return { ok: false, error: "project not found", status: 404 };
+	}
+
+	const inReplyToHeader = getHeader(email.headers, "In-Reply-To");
+	const inReplyTo = inReplyToHeader && bareMessageId(inReplyToHeader);
+	let conv = inReplyTo
+		? await db(env).query.conversation.findFirst({
+				where: (ct, { and, eq: e, exists }) =>
+					and(
+						e(ct.projectId, proj.id),
+						exists(
+							db(env)
+								.select()
+								.from(message)
+								.where(
+									and(
+										e(message.conversationId, ct.id),
+										e(message.emailMessageId, inReplyTo),
+									),
+								),
+						),
+					),
+			})
+		: undefined;
+
+	const matchedByThread = !!conv;
+	if (!conv) {
+		conv = await db(env).query.conversation.findFirst({
+			where: (ct, { and, eq: e }) =>
+				and(e(ct.projectId, proj.id), e(ct.email, fromAddress)),
+			orderBy: (ct, { desc }) => desc(ct.updatedAt),
+		});
+	}
+	if (!conv) {
+		return { ok: false, error: "conversation not found", status: 404 };
+	}
+
+	const content = (email.text ?? email.html ?? "").trim();
+	if (!content) {
+		console.warn(
+			"[inbound-email] empty body; has text/html keys=",
+			Object.keys(email),
+		);
+		return { ok: false, error: "empty body", status: 400 };
+	}
+	await insertMessage(env, {
+		conversationId: conv.id,
+		role: "user",
+		content,
+	});
+
+	// `matched` says whether In-Reply-To threading worked or the sender
+	// fallback caught it — a rising fallback share means clients are dropping
+	// our Message-ID and threading needs attention.
+	return {
+		ok: true,
+		event: {
+			event: ANALYTICS_EVENTS.inboundEmailReceived,
+			distinctId: conv.clientId,
+			properties: {
+				project_id: proj.id,
+				workspace_id: proj.workspaceId,
+				matched: matchedByThread ? "in_reply_to" : "sender_fallback",
+			},
+		},
+	};
+}
+
+/** threadReply, at most once per Message-ID. */
+async function threadOnce(
+	env: Env,
+	email: InboundEmail,
+): Promise<ThreadResult> {
+	if (!recipientAddresses(email).some((a) => parseInboundLocal(a) !== null)) {
+		return { ok: false, error: "no matching local part", status: 400 };
+	}
+	if (!(await claimInbound(env, "thread", email))) {
+		return { ok: true, event: null };
+	}
+	let result: ThreadResult;
+	try {
+		result = await threadReply(env, email);
+	} catch (err) {
+		await releaseInbound(env, "thread", email);
+		throw err;
+	}
+	if (!result.ok) {
+		await releaseInbound(env, "thread", email);
+	}
+	return result;
+}
+
+/**
+ * Ploy Email delivers here, once per recipient, for the addresses under
+ * `email.receive` in ploy.yaml. A reply+ address goes into its conversation,
+ * every other address to the team inbox. Ploy relays the team's answer back
+ * from the address the customer wrote to. Throwing makes Ploy try again.
+ */
+export async function handlePloyEmail(
+	incoming: PloyEmailMessage,
+	env: Env,
+	ctx: Pick<ExecutionContext, "waitUntil">,
+) {
+	const email: InboundEmail = {
+		to: [incoming.to.trim()],
+		from: incoming.headers.get("from") ?? incoming.from,
+		subject: incoming.headers.get("subject") ?? undefined,
+		headers: Object.fromEntries(incoming.headers),
+	};
+
+	if (parseInboundLocal(incoming.to.trim()) === null) {
+		const forwardTo = env.vars.SUPPORT_FORWARD_TO?.trim();
+		if (!forwardTo) {
+			throw new Error("SUPPORT_FORWARD_TO is not set; cannot forward email");
+		}
+		if (!(await claimInbound(env, "forward", email))) {
+			return;
+		}
+		try {
+			await incoming.forward(forwardTo, undefined, {
+				relayReplies: true,
+				subjectTag: true,
+			});
+		} catch (err) {
+			await releaseInbound(env, "forward", email);
+			throw err;
+		}
+		return;
+	}
+
+	const body = await PostalMime.parse(incoming.raw);
+	const result = await threadOnce(env, {
+		...email,
+		text: body.text,
+		html: body.html,
+	});
+	if (!result.ok) {
+		// Listed as rejected on Ploy's Email page instead of vanishing.
+		incoming.setReject(result.error);
+		return;
+	}
+	if (result.event) {
+		ctx.waitUntil(captureEvent(env, result.event));
+	}
+}
+
 export const inboundEmail = new Hono<AppContext>().post(
 	"/webhooks/inbound-email",
 	async (c) => {
@@ -219,7 +442,7 @@ export const inboundEmail = new Hono<AppContext>().post(
 		// shared mailbox exists). This runs unconditionally, before any
 		// project/conversation matching — team mail must always redirect.
 		const forwarded = isForwardTrigger(full);
-		if (forwarded) {
+		if (forwarded && (await claimInbound(c.env, "forward", full))) {
 			await forwardInboundCopy(c.env, full);
 		}
 		// Once forwarded, the delivery is fully handled no matter what the
@@ -230,90 +453,13 @@ export const inboundEmail = new Hono<AppContext>().post(
 				? c.json({ ok: true, forwarded: true, skipped: error })
 				: c.json({ error }, status);
 
-		const localPart = recipientAddresses(full)
-			.map(parseInboundLocal)
-			.find((v): v is string => v !== null);
-		if (!localPart) {
-			if (!forwarded) {
-				console.warn("[inbound-email] no matching local part; to=", full.to);
-			}
-			return fail("no matching local part", 400);
+		const result = await threadOnce(c.env, full);
+		if (!result.ok) {
+			return fail(result.error, result.status);
 		}
-		const fromAddress = parseFromAddress(full.from);
-		if (!fromAddress) {
-			console.warn("[inbound-email] no sender address; from=", full.from);
-			return fail("no sender address", 400);
+		if (result.event) {
+			captureInBackground(c, result.event);
 		}
-		const proj = await db(c.env).query.project.findFirst({
-			where: (pt, { eq: e }) => e(pt.inboundEmailLocal, localPart),
-		});
-		if (!proj) {
-			return fail("project not found", 404);
-		}
-
-		const inReplyTo = getHeader(full.headers, "In-Reply-To")?.replace(
-			/[<>]/g,
-			"",
-		);
-		let conv = inReplyTo
-			? await db(c.env).query.conversation.findFirst({
-					where: (ct, { and, eq: e, exists }) =>
-						and(
-							e(ct.projectId, proj.id),
-							exists(
-								db(c.env)
-									.select()
-									.from(message)
-									.where(
-										and(
-											e(message.conversationId, ct.id),
-											e(message.emailMessageId, inReplyTo),
-										),
-									),
-							),
-						),
-				})
-			: undefined;
-
-		const matchedByThread = !!conv;
-		if (!conv) {
-			conv = await db(c.env).query.conversation.findFirst({
-				where: (ct, { and, eq: e }) =>
-					and(e(ct.projectId, proj.id), e(ct.email, fromAddress)),
-				orderBy: (ct, { desc }) => desc(ct.updatedAt),
-			});
-		}
-
-		if (!conv) {
-			return fail("conversation not found", 404);
-		}
-
-		const content = (full.text ?? full.html ?? "").trim();
-		if (!content) {
-			console.warn(
-				"[inbound-email] empty body; has text/html keys=",
-				Object.keys(full),
-			);
-			return fail("empty body", 400);
-		}
-		await insertMessage(c.env, {
-			conversationId: conv.id,
-			role: "user",
-			content,
-		});
-
-		// `matched` says whether In-Reply-To threading worked or the sender
-		// fallback caught it — a rising fallback share means clients are dropping
-		// our Message-ID and threading needs attention.
-		captureInBackground(c, {
-			event: ANALYTICS_EVENTS.inboundEmailReceived,
-			distinctId: conv.clientId,
-			properties: {
-				project_id: proj.id,
-				workspace_id: proj.workspaceId,
-				matched: matchedByThread ? "in_reply_to" : "sender_fallback",
-			},
-		});
 
 		return c.json({ ok: true });
 	},

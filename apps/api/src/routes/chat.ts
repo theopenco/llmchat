@@ -9,7 +9,7 @@ import {
 } from "@/lib/conversation-summary";
 import { findOrCreateConversation } from "@/lib/conversations";
 import { db } from "@/lib/db";
-import { insertMessage } from "@/lib/messages";
+import { insertMessage, setEmailMessageId } from "@/lib/messages";
 import { buildReplyToAddress, escapeHtml, sendEmail } from "@/lib/email";
 import {
 	ESCALATED_HOLDING_MESSAGE,
@@ -589,7 +589,7 @@ export const chat = new Hono<AppContext>()
 		const ackMessageId = c.env.vars.INBOUND_EMAIL_DOMAIN
 			? `${crypto.randomUUID()}@${c.env.vars.INBOUND_EMAIL_DOMAIN}`
 			: null;
-		const { messageCount } = await insertMessage(c.env, {
+		const { messageCount, row: ackRow } = await insertMessage(c.env, {
 			conversationId: conv.id,
 			role: "system",
 			content: "Visitor requested a human operator",
@@ -675,7 +675,7 @@ export const chat = new Hono<AppContext>()
 		const ackReplyTo = buildReplyToAddress(c.env, project.inboundEmailLocal);
 		if (visitorEmail && ackMessageId && ackReplyTo) {
 			try {
-				await sendEmail(c.env, {
+				const sent = await sendEmail(c.env, {
 					to: visitorEmail,
 					subject: `Re: your message to ${project.name}`,
 					html:
@@ -690,6 +690,9 @@ export const chat = new Hono<AppContext>()
 					replyTo: ackReplyTo,
 					headers: { "Message-ID": `<${ackMessageId}>` },
 				});
+				if (sent.messageId) {
+					await setEmailMessageId(c.env, ackRow.id, sent.messageId);
+				}
 			} catch (err) {
 				// Best-effort: a failed acknowledgement must not fail escalation.
 				console.error("escalate: customer acknowledgement email failed", err);

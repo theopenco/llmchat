@@ -132,13 +132,16 @@ importers:
       hono:
         specifier: ^4.13.19
         version: 4.13.19
+      postal-mime:
+        specifier: ^4.3.0
+        version: 4.3.0
       zod:
         specifier: ^4.6.7
         version: 4.6.7
     devDependencies:
       '@meetploy/types':
-        specifier: ^1.32.0
-        version: 1.32.0
+        specifier: ^1.35.1
+        version: 1.35.1
       '@types/node':
         specifier: ^22
         version: 22.20.5
@@ -2051,6 +2054,9 @@ packages:
 
   '@meetploy/types@1.32.0':
     resolution: {integrity: sha512-2rcgKszRiwRBpnT+aOHzCwbHrvV09+J8UJp6etLkepnJ19LPqNR63F6N5p6Obk5nS9iWaXCd9a5IcZfBUgiXWw==}
+
+  '@meetploy/types@1.35.1':
+    resolution: {integrity: sha512-BMY3DjgFa/PtCtOiJftckcLBgizcQSaxB/N9EtJdY1rDxyN6ZcUsUah0DobvsdpwtUAECTPGuPKb+BWC13jCTA==}
 
   '@modelcontextprotocol/sdk@1.32.2':
     resolution: {integrity: sha512-SWsVtH/0vULSQStoZ6xxH2K09Li8fXYTMC64ZeogCdpZ3XSi1eCPOByV1OpuJxuI3OcmHhosDWYyii07tpPsLw==}
@@ -5682,6 +5688,10 @@ packages:
     resolution: {integrity: sha512-Nc3IT5yHzflTfbjgqWcCPpo7DaKy4FnpB0l/zCAW0Tc7jxAiuqSxHasntB3D7887LSrA93kDJ9IXovxJYxyLCA==}
     engines: {node: '>=4'}
 
+  postal-mime@4.3.0:
+    resolution: {integrity: sha512-RWFFAuKoC0VT8o13xIEwZSUO96xF3/H0Ig1rZ9hJX/RVU4BTWihTYrSR7zGbZHzIfEJPutFb6ideC7n+w3oA+A==}
+    engines: {node: '>=20'}
+
   postcss@8.5.23:
     resolution: {integrity: sha512-g50586zr4bZmwFiTlflMu8E0bDTb5I5gertgwAKmsdUlTQIhZtunzUlD1WSzwcVWPoAVpsrA6vlfCD7oXvRwgg==}
     engines: {node: ^10 || ^12 || >=14}
@@ -6754,14 +6764,17 @@ packages:
   yuku-analyzer@0.19.0:
     resolution: {integrity: sha512-Iu7DV5cWOQ3ERSA7oBquz/RT5IEGsUyUeCivYs9lQaZ4nSjM31yD17mH616JKcTyVoVWYivsFZ+twT3UyBosTA==}
     engines: {node: '>=14.18.0'}
+    deprecated: 'Yuku is now one package with one core. Use "yuku" instead: https://yuku.fyi/javascript/. Existing installs keep working but get no more fixes.'
 
   yuku-ast@0.19.0:
     resolution: {integrity: sha512-PyCsiScaelhxBGzL8dyeJkLqvRZycoh78R31Vrt/WqYrm0hMFoKwIw/X7Dx5mBKLWAMlV9I9HEyBOHnj2gZVyw==}
     engines: {node: '>=14.18.0'}
+    deprecated: 'Yuku is now one package with one core. Use "yuku" instead: https://yuku.fyi/javascript/. Existing installs keep working but get no more fixes.'
 
   yuku-core@0.19.0:
     resolution: {integrity: sha512-kYK9e1XdfirNhkipzW0wmMcSWcVF/CWnuugodfVYRCUwvoBefweL9HzB96OiKEhsx78V5WbUxbJqlizMX869Qg==}
     engines: {node: '>=14.18.0'}
+    deprecated: 'Yuku is now one package with one core. Use "yuku" instead: https://yuku.fyi/javascript/. Existing installs keep working but get no more fixes.'
 
   zbsearch@4.0.4:
     resolution: {integrity: sha512-uajYItKQcOP6f1z+XqzJSIx1jQPe7PbXajElh7r60KGc1MoSIn/hH9d++SvtkT78GXrZB4fah/e8Ts8jFh2CGw==}
@@ -7755,6 +7768,8 @@ snapshots:
       - utf-8-validate
 
   '@meetploy/types@1.32.0': {}
+
+  '@meetploy/types@1.35.1': {}
 
   '@modelcontextprotocol/sdk@1.32.2(zod@4.6.7)':
     dependencies:
@@ -11407,6 +11422,8 @@ snapshots:
       playwright-core: 1.65.1
 
   pluralize@8.0.0: {}
+
+  postal-mime@4.3.0: {}
 
   postcss@8.5.23:
     dependencies:
