@@ -9,6 +9,11 @@ import type { Env } from "@/env";
  * delivery attempt (150 s after the first), so a run that was stopped halfway
  * is picked up by a retry instead of losing the email. */
 const CLAIM_SECONDS = 120;
+/** How often a send that is still running renews its claim. */
+const RENEW_SECONDS = 30;
+
+/** Now, in whole seconds as stored. */
+const currentSecond = () => new Date(Math.floor(Date.now() / 1000) * 1000);
 
 export type OnceResult = { ok: true } | { ok: false; error: unknown };
 
@@ -54,13 +59,13 @@ export async function sendOnce(
 	recipient: string,
 	send: () => Promise<unknown>,
 ): Promise<OnceResult> {
-	// Whole seconds, as stored: the value also tells our claim from a later one.
-	const now = new Date(Math.floor(Date.now() / 1000) * 1000);
+	// Also tells our claim from a later one.
+	let claimedAt = currentSecond();
 	let id: string | null = null;
 	if (emailId) {
 		const key = await sha256Hex("forward", emailId, recipient);
 		try {
-			const { state } = await claim(env, key, now);
+			const { state } = await claim(env, key, claimedAt);
 			if (state === "done") {
 				return { ok: true };
 			}
@@ -76,27 +81,55 @@ export async function sendOnce(
 		}
 	}
 
+	const ours = () =>
+		and(
+			eq(inboundForward.id, id ?? ""),
+			eq(inboundForward.claimedAt, claimedAt),
+			isNull(inboundForward.doneAt),
+		);
+	// Without this a send slower than the claim would be taken over while it
+	// still runs, and the recipient would get the email twice.
+	let renewal = Promise.resolve();
+	const renew = async () => {
+		const next = currentSecond();
+		try {
+			const kept = await db(env)
+				.update(inboundForward)
+				.set({ claimedAt: next })
+				.where(ours())
+				.returning({ id: inboundForward.id });
+			if (kept.length > 0) {
+				claimedAt = next;
+			}
+		} catch (err) {
+			console.error("[inbound-email] renewing the claim failed", err);
+		}
+	};
+	const timer = id
+		? setInterval(() => {
+				renewal = renewal.then(renew);
+			}, RENEW_SECONDS * 1000)
+		: undefined;
+
 	let result: OnceResult = { ok: true };
 	try {
 		await send();
 	} catch (error) {
 		result = { ok: false, error };
+	} finally {
+		clearInterval(timer);
 	}
 
 	if (id) {
-		const ours = and(
-			eq(inboundForward.id, id),
-			eq(inboundForward.claimedAt, now),
-			isNull(inboundForward.doneAt),
-		);
+		await renewal;
 		try {
 			if (result.ok) {
 				await db(env)
 					.update(inboundForward)
 					.set({ doneAt: new Date() })
-					.where(ours);
+					.where(ours());
 			} else {
-				await db(env).delete(inboundForward).where(ours);
+				await db(env).delete(inboundForward).where(ours());
 			}
 		} catch (err) {
 			// The claim runs out by itself.
