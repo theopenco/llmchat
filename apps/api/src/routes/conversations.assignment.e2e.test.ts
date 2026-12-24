@@ -263,16 +263,45 @@ describe("claim-on-reply (R4/A2)", () => {
 	it("the claim survives a FAILING email send (claim sits before sendEmail)", async () => {
 		sqlite.exec("UPDATE conversation SET email = 'v@x.io' WHERE id = 'c1'");
 		const { sendEmail } = await import("@/lib/email");
-		vi.mocked(sendEmail).mockRejectedValueOnce(new Error("resend down"));
+		vi.mocked(sendEmail).mockRejectedValueOnce(
+			Object.assign(new Error("too many"), {
+				name: "EmailError",
+				code: "recipient_rate_limited",
+			}),
+		);
 		const quiet = vi.spyOn(console, "error").mockImplementation(() => {});
 		const res = await reply("u2", "c1");
-		expect(res.status).toBe(500);
-		// The reply row + claim both persisted; only the email failed.
+		// The reply row + claim both persisted; only the email failed. An error
+		// status would make the operator send the stored reply again.
+		expect(res.status).toBe(200);
+		expect(await res.json()).toEqual({
+			ok: true,
+			emailSent: false,
+			emailError: "recipient_rate_limited",
+		});
 		expect(assignmentRows(sqlite)[0]).toMatchObject({
 			conversation_id: "c1",
 			assignee_user_id: "u2",
 		});
 		quiet.mockRestore();
+	});
+
+	it("stores the Message-ID the provider chose, for matching the answer", async () => {
+		sqlite.exec("UPDATE conversation SET email = 'v@x.io' WHERE id = 'c1'");
+		const { sendEmail } = await import("@/lib/email");
+		vi.mocked(sendEmail).mockResolvedValueOnce({
+			id: "e1",
+			messageId: "abc@email.amazonses.com",
+		});
+		const res = await reply("u2", "c1");
+		expect(await res.json()).toEqual({ ok: true, emailSent: true });
+		expect(
+			sqlite
+				.prepare(
+					"SELECT email_message_id FROM message WHERE conversation_id = 'c1' AND role = 'admin'",
+				)
+				.all(),
+		).toEqual([{ email_message_id: "abc@email.amazonses.com" }]);
 	});
 
 	it("notes never claim (structural: the claim lives only in /reply)", async () => {

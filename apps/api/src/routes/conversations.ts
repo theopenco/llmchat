@@ -12,7 +12,12 @@ import { db } from "@/lib/db";
 import { rateLimit } from "@/lib/kv";
 import { generateSuggestion, resolveServableModel } from "@/lib/llm";
 import { insertMessage, setEmailMessageId } from "@/lib/messages";
-import { buildReplyToAddress, escapeHtml, sendEmail } from "@/lib/email";
+import {
+	buildReplyToAddress,
+	emailErrorCode,
+	escapeHtml,
+	sendEmail,
+} from "@/lib/email";
 import { resolveAccess } from "@/lib/plan";
 import { captureEvent } from "@/lib/posthog";
 import {
@@ -52,6 +57,7 @@ import {
 import { ANALYTICS_EVENTS, isPaidPlan, RECAP_ROLES } from "@llmchat/shared";
 
 import type { AppContext } from "@/env";
+import type { SentEmail } from "@/lib/email";
 
 /** A tag as attached to a conversation in list responses. */
 type ConversationTagView = { id: string; name: string; color: string | null };
@@ -705,8 +711,8 @@ export const conversations = new Hono<AppContext>()
 
 			// Claim-on-reply (#96 R4/A2): the first reply to an UNASSIGNED
 			// conversation assigns the replier — AFTER the successful message insert
-			// (a failed reply never claims) and BEFORE the email send (sendEmail
-			// throws on a Resend failure, which must not skip the claim). ON
+			// (a failed reply never claims) and BEFORE the email send (a
+			// failed send must not skip the claim). ON
 			// CONFLICT DO NOTHING is first-wins in one statement (D1 serializes
 			// writers — the property insertMessage's sequence subquery relies on),
 			// so it never reassigns and a concurrent double-reply yields exactly one
@@ -735,8 +741,12 @@ export const conversations = new Hono<AppContext>()
 				}
 			}
 
-			if (conv.email) {
-				const sent = await sendEmail(c.env, {
+			if (!conv.email) {
+				return c.json({ ok: true, emailSent: false });
+			}
+			let sent: SentEmail;
+			try {
+				sent = await sendEmail(c.env, {
 					to: conv.email,
 					subject: `Re: your support conversation`,
 					html: `<p>${escapeHtml(content)}</p>`,
@@ -744,18 +754,26 @@ export const conversations = new Hono<AppContext>()
 					replyTo: buildReplyToAddress(c.env, proj.inboundEmailLocal),
 					headers: { "Message-ID": `<${messageId}>` },
 				});
-				if (sent.messageId) {
-					try {
-						await setEmailMessageId(c.env, row.id, sent.messageId);
-					} catch (err) {
-						// The email is out: failing now would make the operator send it
-						// twice. Replies still match by sender address.
-						console.error("reply: storing the Message-ID failed", err);
-					}
+			} catch (err) {
+				// The reply is stored and the visitor sees it in the widget. An error
+				// here would make the operator send it a second time.
+				console.error("reply: email not sent", err);
+				return c.json({
+					ok: true,
+					emailSent: false,
+					emailError: emailErrorCode(err),
+				});
+			}
+			if (sent.messageId) {
+				try {
+					await setEmailMessageId(c.env, row.id, sent.messageId);
+				} catch (err) {
+					// Replies still match by sender address.
+					console.error("reply: storing the Message-ID failed", err);
 				}
 			}
 
-			return c.json({ ok: true });
+			return c.json({ ok: true, emailSent: true });
 		},
 	)
 	// Assignment (#96, docs/goals/assignment.md): workflow metadata ONLY — it is

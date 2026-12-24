@@ -20,7 +20,13 @@ export async function setEmailMessageId(
 		.where(eq(message.id, id));
 }
 
+/** `InsertMessageInput.id` is already stored: this message is a repeat. */
+export class DuplicateMessageError extends Error {}
+
 export interface InsertMessageInput {
+	/** Only for messages that can be delivered twice (inbound email): a second
+	 * insert with the same id throws DuplicateMessageError. */
+	id?: string;
 	conversationId: string;
 	role: MessageRow["role"];
 	content: string;
@@ -61,6 +67,7 @@ export async function insertMessage(
 		db(env)
 			.insert(message)
 			.values({
+				...(input.id ? { id: input.id } : {}),
 				conversationId: input.conversationId,
 				role: input.role,
 				content: input.content,
@@ -77,6 +84,15 @@ export async function insertMessage(
 	} catch (err) {
 		if (!isUniqueViolation(err)) {
 			throw err;
+		}
+		if (input.id) {
+			const [stored] = await db(env)
+				.select({ id: message.id })
+				.from(message)
+				.where(eq(message.id, input.id));
+			if (stored) {
+				throw new DuplicateMessageError(`message ${input.id} exists`);
+			}
 		}
 		console.error(
 			"insertMessage: unique sequence collision, retrying once",

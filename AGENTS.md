@@ -161,6 +161,8 @@ Fixed-window counters in the `STATE` binding (JSON buckets, read-modify-write â€
 
 `/v1/escalate` writes a `system` message, stamps `conversation.escalatedAt`, emails `project.notifyEmail` (via Resend `fetch`, Reply-To `reply+<inboundEmailLocal>@<INBOUND_EMAIL_DOMAIN>`), and posts to `project.slackWebhookUrl` (best-effort). Inbound replies hit `/webhooks/inbound-email` (Svix-verified Resend webhook): the handler parses the `reply+<local>@â€¦` address to find the project, matches the conversation by `In-Reply-To` (against `message.emailMessageId`) or falls back to the sender's latest conversation, and appends a visitor message.
 
+The same file exports `handlePloyEmail`, the worker's `email()` handler for Ploy Email. While both providers are on they deliver every email twice; once `SUPPORT_FORWARD_TO` is set, each one is handled once: a reply's `message.id` is derived from its Message-ID, and each copy to a team inbox is claimed in `inbound_forward` (`lib/inbound-once.ts`).
+
 ### Discord operator notifications & traffic report (`lib/discord.ts`, `lib/traffic-report.ts`)
 
 Ported from llmgateway's automations; plain `fetch` to Discord incoming webhooks (workerd-safe, no discord.js). Everything no-ops when its env is unset, so local dev and self-hosters need zero Discord/PostHog setup.

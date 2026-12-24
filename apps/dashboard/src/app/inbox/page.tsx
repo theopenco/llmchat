@@ -56,6 +56,10 @@ import {
 import { ProjectSwitcher } from "./_components/ProjectSwitcher";
 import { ReplyComposer, type ComposerMode } from "./_components/ReplyComposer";
 import {
+	describeEmailError,
+	type ReplyResult,
+} from "./_components/reply-result";
+import {
 	deriveStatus,
 	STATUS_PILL,
 	type AssigneeFilter,
@@ -543,22 +547,34 @@ function InboxPageInner() {
 	// hit send (a temp admin bubble that stick-to-bottom follows), then the real
 	// row replaces it on reconcile. A failed send rolls the bubble back and keeps
 	// the typed text so it can be retried.
-	const replyMut = useOptimisticMutation<{
-		tempId: string;
-		content: string;
-		createdAt: string;
-	}>({
+	const replyMut = useOptimisticMutation<
+		{
+			tempId: string;
+			content: string;
+			createdAt: string;
+		},
+		ReplyResult
+	>({
 		queryKey: ["thread", projectId, selectedId],
 		apply: (prev, vars) => appendOptimisticReply(prev, vars),
 		mutationFn: (vars) =>
-			api(`/api/projects/${projectId}/conversations/${selectedId}/reply`, {
-				method: "POST",
-				body: { content: vars.content },
-				workspaceId: workspaceId!,
-			}),
-		onSuccess: () => {
+			api<ReplyResult>(
+				`/api/projects/${projectId}/conversations/${selectedId}/reply`,
+				{
+					method: "POST",
+					body: { content: vars.content },
+					workspaceId: workspaceId!,
+				},
+			),
+		onSuccess: ({ emailError }) => {
 			composer.clear();
-			toast.success("Reply sent");
+			if (emailError) {
+				toast.warning("Reply saved, but the email was not sent", {
+					description: describeEmailError(emailError),
+				});
+			} else {
+				toast.success("Reply sent");
+			}
 			track(ANALYTICS_EVENTS.replySent);
 			// The reply bumps updatedAt + the preview. Revalidate the HEAD only (not
 			// the whole paginated list): the conversation jumps to the newest page,

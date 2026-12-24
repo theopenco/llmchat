@@ -3,8 +3,9 @@ import { Hono } from "hono";
 import PostalMime from "postal-mime";
 
 import { db } from "@/lib/db";
-import { insertMessage } from "@/lib/messages";
+import { DuplicateMessageError, insertMessage } from "@/lib/messages";
 import { bareMessageId, escapeHtml, sendEmail } from "@/lib/email";
+import { inboundMessageRowId, sendOnce } from "@/lib/inbound-once";
 import { captureEvent, captureInBackground } from "@/lib/posthog";
 import { verifySvixSignature } from "@/lib/svix";
 
@@ -12,6 +13,7 @@ import { message } from "@llmchat/db";
 import { ANALYTICS_EVENTS } from "@llmchat/shared";
 
 import type { AppContext, Env } from "@/env";
+import type { OnceResult } from "@/lib/inbound-once";
 import type { CaptureInput } from "@/lib/posthog";
 
 // Stopgap shared inbox: until a real team mailbox exists, mail the inbound
@@ -26,6 +28,28 @@ const FORWARD_INBOUND_TO = [
 	"haythamchhilif@gmail.com",
 	"contact@luca-steeb.com",
 ];
+
+/** Reply addresses of mail Ploy forwarded (`support+ploy-<token>@…`). Ploy
+ * passes the team's answer on to the customer itself. */
+const PLOY_RELAY_ADDRESS = /\+ploy-[0-9a-f]{20}@/i;
+
+/**
+ * The team inbox. Setting it turns receiving through Ploy Email on, and with it
+ * the check that an email arriving through both providers is handled once.
+ */
+function teamInbox(env: Env): string | null {
+	const address = env.vars.SUPPORT_FORWARD_TO?.trim();
+	if (!address) {
+		return null;
+	}
+	if (address.toLowerCase().endsWith(`@${FORWARD_INBOUND_DOMAIN}`)) {
+		console.error(
+			"[inbound-email] SUPPORT_FORWARD_TO is on the receiving domain and would loop; ignoring it",
+		);
+		return null;
+	}
+	return address;
+}
 
 /**
  * Every bare address the email was delivered to. `to` alone is not enough:
@@ -48,7 +72,8 @@ function isForwardTrigger(email: InboundEmail): boolean {
 		const lower = addr.toLowerCase();
 		return (
 			lower.endsWith(`@${FORWARD_INBOUND_DOMAIN}`) &&
-			!lower.startsWith("reply+")
+			!lower.startsWith("reply+") &&
+			!PLOY_RELAY_ADDRESS.test(lower)
 		);
 	});
 }
@@ -64,6 +89,7 @@ interface InboundEvent {
 
 interface InboundEmail {
 	email_id?: string;
+	message_id?: string;
 	from?: string;
 	to?: string[];
 	cc?: string[];
@@ -106,42 +132,49 @@ function getHeader(
 	return hit?.[1];
 }
 
-/**
- * Copy a received email to the stopgap team addresses. Best-effort: a forward
- * failure must never break conversation threading, so failures are only
- * logged. Reply-To is set to the original sender so replying from a personal
- * inbox goes to the visitor, not back at the webhook.
- */
-async function forwardInboundCopy(
-	env: Env,
-	email: InboundEmail,
-	recipients: string[],
-) {
+/** Copy a received email to one inbox. Reply-To is the original sender, so
+ * answering from a personal inbox goes to the visitor, not back at us. */
+async function forwardCopy(env: Env, email: InboundEmail, to: string) {
 	const meta = `From: ${email.from ?? "unknown"}\nTo: ${(email.to ?? []).join(", ") || "unknown"}`;
 	const text = `${meta}\n\n${email.text ?? "(no text body)"}`;
 	const metaHtml = `<p style="color:#666;font-size:12px;margin:0 0 8px">${escapeHtml(meta).replace(/\n/g, "<br>")}</p><hr>`;
 	const html =
 		metaHtml +
 		(email.html ?? `<pre>${escapeHtml(email.text ?? "(no text body)")}</pre>`);
-	const results = await Promise.allSettled(
+	await sendEmail(env, {
+		to,
+		subject: `Fwd: ${email.subject ?? "(no subject)"}`,
+		html,
+		text,
+		replyTo: parseFromAddress(email.from) ?? undefined,
+	});
+}
+
+/**
+ * Copy a received email to each recipient, once per recipient when `onceId` is
+ * set. Failures are logged and returned, never thrown: they must not break
+ * conversation threading.
+ */
+async function forwardCopies(
+	env: Env,
+	email: InboundEmail,
+	recipients: string[],
+	onceId: string | null,
+): Promise<Map<string, OnceResult>> {
+	const results = await Promise.all(
 		recipients.map((to) =>
-			sendEmail(env, {
-				to,
-				subject: `Fwd: ${email.subject ?? "(no subject)"}`,
-				html,
-				text,
-				replyTo: parseFromAddress(email.from) ?? undefined,
-			}),
+			sendOnce(env, onceId, to, () => forwardCopy(env, email, to)),
 		),
 	);
 	for (const [i, r] of results.entries()) {
-		if (r.status === "rejected") {
+		if (!r.ok) {
 			console.error(
 				`[inbound-email] forward to ${recipients[i]} failed`,
-				r.reason,
+				r.error,
 			);
 		}
 	}
+	return new Map(recipients.map((to, i) => [to, results[i]!]));
 }
 
 /**
@@ -174,64 +207,26 @@ async function fetchReceivedEmail(
 	}
 }
 
-type InboundKind = "forward" | "thread";
-
-/** While mail moves from Resend to Ploy Email, both can receive the same
- * message (they share one Amazon mail host). This is how long a handled
- * Message-ID is remembered. Only active once SUPPORT_FORWARD_TO is set, which
- * is what turns receiving through Ploy on. */
-const INBOUND_CLAIM_SECONDS = 7 * 24 * 60 * 60;
-
-function inboundClaimKey(kind: InboundKind, email: InboundEmail) {
-	const id = getHeader(email.headers, "Message-ID");
-	return id ? `inbound:${kind}:${bareMessageId(id)}` : null;
-}
-
-/** True when this message was not handled yet, and marks it as handled. Fails
- * open: a double is better than a lost customer email. */
-async function claimInbound(env: Env, kind: InboundKind, email: InboundEmail) {
-	const key = env.vars.SUPPORT_FORWARD_TO ? inboundClaimKey(kind, email) : null;
-	if (!key) {
-		return true;
-	}
-	const now = Math.floor(Date.now() / 1000);
-	try {
-		const until = Number(await env.STATE.get(key));
-		if (until > now) {
-			return false;
-		}
-		await env.STATE.set(key, String(now + INBOUND_CLAIM_SECONDS));
-	} catch (err) {
-		console.error("[inbound-email] state store unavailable, not deduping", err);
-	}
-	return true;
-}
-
-/** Undo a claim after a failure, so a retry is handled again. */
-async function releaseInbound(
-	env: Env,
-	kind: InboundKind,
-	email: InboundEmail,
-) {
-	const key = env.vars.SUPPORT_FORWARD_TO ? inboundClaimKey(kind, email) : null;
-	if (!key) {
-		return;
-	}
-	try {
-		await env.STATE.set(key, "0");
-	} catch (err) {
-		console.error("[inbound-email] releasing the claim failed", err);
-	}
+/** What identifies an email, whichever provider delivered it: its Message-ID.
+ * Resend has it in a field of its own, Ploy in the headers. Without one,
+ * Resend's id still catches Resend's own retries. */
+function inboundEmailId(email: InboundEmail): string | null {
+	const messageId = bareMessageId(
+		email.message_id ?? getHeader(email.headers, "Message-ID") ?? "",
+	);
+	return messageId || email.email_id || null;
 }
 
 type ThreadResult =
 	| { ok: true; event: CaptureInput | null }
 	| { ok: false; error: string; status: 400 | 404 };
 
-/** Add an email sent to a reply+ address to its conversation. */
+/** Add an email sent to a reply+ address to its conversation, at most once per
+ * `onceId`. */
 async function threadReply(
 	env: Env,
 	email: InboundEmail,
+	onceId: string | null,
 ): Promise<ThreadResult> {
 	const localPart = recipientAddresses(email)
 		.map(parseInboundLocal)
@@ -293,11 +288,19 @@ async function threadReply(
 		);
 		return { ok: false, error: "empty body", status: 400 };
 	}
-	await insertMessage(env, {
-		conversationId: conv.id,
-		role: "user",
-		content,
-	});
+	try {
+		await insertMessage(env, {
+			...(onceId ? { id: await inboundMessageRowId(proj.id, onceId) } : {}),
+			conversationId: conv.id,
+			role: "user",
+			content,
+		});
+	} catch (err) {
+		if (err instanceof DuplicateMessageError) {
+			return { ok: true, event: null };
+		}
+		throw err;
+	}
 
 	// `matched` says whether In-Reply-To threading worked or the sender
 	// fallback caught it — a rising fallback share means clients are dropping
@@ -316,28 +319,21 @@ async function threadReply(
 	};
 }
 
-/** threadReply, at most once per Message-ID. */
-async function threadOnce(
-	env: Env,
-	email: InboundEmail,
-): Promise<ThreadResult> {
-	if (!recipientAddresses(email).some((a) => parseInboundLocal(a) !== null)) {
-		return { ok: false, error: "no matching local part", status: 400 };
-	}
-	if (!(await claimInbound(env, "thread", email))) {
-		return { ok: true, event: null };
-	}
-	let result: ThreadResult;
-	try {
-		result = await threadReply(env, email);
-	} catch (err) {
-		await releaseInbound(env, "thread", email);
-		throw err;
-	}
-	if (!result.ok) {
-		await releaseInbound(env, "thread", email);
-	}
-	return result;
+/** Body, sender and subject of the raw email, decoded. */
+async function parseRaw(raw: PloyEmailMessage["raw"]) {
+	const { text, html, subject, from } = await PostalMime.parse(raw);
+	const name = from?.name?.replace(/[<>]/g, "").trim();
+	const sender = from?.address
+		? name
+			? `${name} <${from.address}>`
+			: from.address
+		: undefined;
+	return {
+		text,
+		html,
+		...(subject ? { subject } : {}),
+		...(sender ? { from: sender } : {}),
+	};
 }
 
 /**
@@ -358,45 +354,42 @@ export async function handlePloyEmail(
 		subject: incoming.headers.get("subject") ?? undefined,
 		headers: Object.fromEntries(incoming.headers),
 	};
+	const team = teamInbox(env);
+	const id = inboundEmailId(email);
 
 	if (parseInboundLocal(incoming.to.trim()) === null) {
-		const forwardTo = env.vars.SUPPORT_FORWARD_TO?.trim();
-		if (!forwardTo) {
-			throw new Error("SUPPORT_FORWARD_TO is not set; cannot forward email");
+		if (!team) {
+			throw new Error("SUPPORT_FORWARD_TO is not usable; cannot forward email");
 		}
-		if (!(await claimInbound(env, "forward", email))) {
-			return;
-		}
-		try {
-			await incoming.forward(forwardTo, undefined, {
+		const forwarded = await sendOnce(env, id, team, () =>
+			incoming.forward(team, undefined, {
 				relayReplies: true,
 				subjectTag: true,
-			});
-		} catch (err) {
-			await releaseInbound(env, "forward", email);
-			throw err;
-		}
-		// The addresses above keep their copy. Best-effort: the team inbox has the
-		// mail already, and failing here would make Ploy deliver it twice.
+			}),
+		);
+		// The addresses in the code keep their copy. Best-effort: only the team
+		// inbox decides whether Ploy has to deliver again.
 		try {
-			const { text, html } = await PostalMime.parse(incoming.raw);
-			await forwardInboundCopy(
+			await forwardCopies(
 				env,
-				{ ...email, text, html },
+				{ ...email, ...(await parseRaw(incoming.raw)) },
 				FORWARD_INBOUND_TO,
+				id,
 			);
 		} catch (err) {
 			console.error("[inbound-email] copying to the team failed", err);
 		}
+		if (!forwarded.ok) {
+			throw forwarded.error;
+		}
 		return;
 	}
 
-	const body = await PostalMime.parse(incoming.raw);
-	const result = await threadOnce(env, {
-		...email,
-		text: body.text,
-		html: body.html,
-	});
+	const result = await threadReply(
+		env,
+		{ ...email, ...(await parseRaw(incoming.raw)) },
+		team ? id : null,
+	);
 	if (!result.ok) {
 		// Listed as rejected on Ploy's Email page instead of vanishing.
 		incoming.setReject(result.error);
@@ -440,6 +433,7 @@ export const inboundEmail = new Hono<AppContext>().post(
 		// The webhook is metadata-only — fetch the full email for body + headers
 		// when they're absent (and we have an id + key to do so). Fetched before
 		// any matching so the forwarded copy below carries the body too.
+		const team = teamInbox(c.env);
 		let full = email;
 		if (
 			(email.text == null || email.headers == null) &&
@@ -452,20 +446,26 @@ export const inboundEmail = new Hono<AppContext>().post(
 			);
 			if (fetched) {
 				full = { ...email, ...fetched };
+			} else if (team) {
+				// Handling it without a body would keep Ploy's complete copy out.
+				return c.json({ error: "could not load the email" }, 503);
 			}
 		}
+		const onceId = team ? inboundEmailId(full) : null;
 
 		// Copy team-address mail to the team's personal inboxes (stopgap until a
 		// shared mailbox exists). This runs unconditionally, before any
 		// project/conversation matching — team mail must always redirect.
 		const forwarded = isForwardTrigger(full);
-		if (forwarded && (await claimInbound(c.env, "forward", full))) {
-			const teamInbox = c.env.vars.SUPPORT_FORWARD_TO?.trim();
-			await forwardInboundCopy(
+		let teamMissed = false;
+		if (forwarded) {
+			const copies = await forwardCopies(
 				c.env,
 				full,
-				teamInbox ? [...FORWARD_INBOUND_TO, teamInbox] : FORWARD_INBOUND_TO,
+				team ? [...FORWARD_INBOUND_TO, team] : FORWARD_INBOUND_TO,
+				onceId,
 			);
+			teamMissed = team !== null && !copies.get(team)?.ok;
 		}
 		// Once forwarded, the delivery is fully handled no matter what the
 		// threading below decides — a non-2xx would make Resend retry, and every
@@ -475,8 +475,17 @@ export const inboundEmail = new Hono<AppContext>().post(
 				? c.json({ ok: true, forwarded: true, skipped: error })
 				: c.json({ error }, status);
 
-		const result = await threadOnce(c.env, full);
+		const result = await threadReply(c.env, full, onceId);
+		if (teamMissed) {
+			// Resend tries again, or Ploy's delivery reaches the team inbox. Whoever
+			// has their copy already does not get another.
+			return c.json({ error: "team inbox not reached" }, 503);
+		}
 		if (!result.ok) {
+			// The team's answer to a mail Ploy forwarded: Ploy delivers it.
+			if (recipientAddresses(full).some((a) => PLOY_RELAY_ADDRESS.test(a))) {
+				return c.json({ ok: true, skipped: "relayed reply" });
+			}
 			return fail(result.error, result.status);
 		}
 		if (result.event) {

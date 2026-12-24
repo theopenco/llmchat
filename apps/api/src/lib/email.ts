@@ -21,6 +21,14 @@ export interface SentEmail {
 	messageId?: string;
 }
 
+/** Why a send failed: Ploy Email's error code, or `send_failed`. */
+export function emailErrorCode(err: unknown): string {
+	const { name, code } = (err ?? {}) as { name?: unknown; code?: unknown };
+	return name === "EmailError" && typeof code === "string"
+		? code
+		: "send_failed";
+}
+
 /** Remove the angle brackets of a Message-ID header value. */
 export function bareMessageId(value: string) {
 	return value.replace(/[<>]/g, "").trim();
