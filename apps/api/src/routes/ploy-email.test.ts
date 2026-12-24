@@ -352,6 +352,29 @@ describe("team mail through both providers", () => {
 		expect(delivered.sort()).toEqual(EVERYONE);
 	});
 
+	it("is sent again after a timeout, even if the copy was already out", async () => {
+		// Ploy gives up on a forward after 30 seconds and cannot say whether it
+		// went out. A second copy to the team beats a customer email nobody sees.
+		const timedOut = ployMessage();
+		timedOut.forward.mockImplementation(async (rcpt) => {
+			delivered.push(rcpt);
+			throw Object.assign(new Error("temporarily unavailable"), {
+				name: "PloyServiceUnavailableError",
+				status: 503,
+			});
+		});
+		await expect(
+			handlePloyEmail(timedOut, shared, { waitUntil: vi.fn() }),
+		).rejects.toThrow(/unavailable/);
+		expect(console.error).toHaveBeenCalledWith(
+			expect.stringContaining("in-1@visitor.example"),
+		);
+
+		await viaPloy();
+		await viaPloy();
+		expect(delivered.sort()).toEqual([...EVERYONE, TEAM].sort());
+	});
+
 	it("treats another Message-ID as another email", async () => {
 		await viaPloy();
 		await viaPloy({ id: "<in-2@visitor.example>" });

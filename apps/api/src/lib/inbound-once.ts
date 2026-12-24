@@ -116,6 +116,11 @@ export async function sendOnce(
 		await send();
 	} catch (error) {
 		result = { ok: false, error };
+		// After a timeout the copy may be out all the same, and a retry sends a
+		// second one. The id finds the email on Ploy's Email page.
+		console.error(
+			`[inbound-email] email ${emailId ?? "without id"}: a copy was not confirmed as sent`,
+		);
 	} finally {
 		clearInterval(timer);
 	}

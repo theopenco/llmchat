@@ -56,6 +56,12 @@ vi.mock("@/lib/workspace", () => ({
 	}),
 }));
 
+// The real client keeps a timer that fires after the test environment is gone,
+// which fails the run now and then.
+vi.mock("@/lib/auth-client", () => ({
+	useSession: () => ({ data: null }),
+}));
+
 vi.mock("@/lib/analytics", () => ({
 	track: vi.fn(),
 	ANALYTICS_EVENTS: new Proxy({}, { get: () => "evt" }),
