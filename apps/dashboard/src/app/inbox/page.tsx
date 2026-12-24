@@ -7,7 +7,14 @@ import {
 	useQueryClient,
 } from "@tanstack/react-query";
 import { useRouter, useSearchParams } from "next/navigation";
-import { Suspense, useCallback, useEffect, useMemo, useState } from "react";
+import {
+	Suspense,
+	useCallback,
+	useEffect,
+	useMemo,
+	useRef,
+	useState,
+} from "react";
 import { toast } from "sonner";
 
 import { ApiError, api, describeApiError } from "@/lib/api";
@@ -55,6 +62,10 @@ import {
 } from "./_components/optimistic-updaters";
 import { ProjectSwitcher } from "./_components/ProjectSwitcher";
 import { ReplyComposer, type ComposerMode } from "./_components/ReplyComposer";
+import {
+	describeEmailError,
+	type ReplyResult,
+} from "./_components/reply-result";
 import {
 	deriveStatus,
 	STATUS_PILL,
@@ -543,22 +554,43 @@ function InboxPageInner() {
 	// hit send (a temp admin bubble that stick-to-bottom follows), then the real
 	// row replaces it on reconcile. A failed send rolls the bubble back and keeps
 	// the typed text so it can be retried.
-	const replyMut = useOptimisticMutation<{
-		tempId: string;
-		content: string;
-		createdAt: string;
-	}>({
+	// Sending the same draft again after an error keeps its id, so a reply that was
+	// stored although the answer got lost is not stored twice.
+	const replyAttempt = useRef<{ draft: string; replyId: string } | null>(null);
+	const replyMut = useOptimisticMutation<
+		{
+			tempId: string;
+			replyId: string;
+			content: string;
+			createdAt: string;
+		},
+		ReplyResult
+	>({
 		queryKey: ["thread", projectId, selectedId],
 		apply: (prev, vars) => appendOptimisticReply(prev, vars),
 		mutationFn: (vars) =>
-			api(`/api/projects/${projectId}/conversations/${selectedId}/reply`, {
-				method: "POST",
-				body: { content: vars.content },
-				workspaceId: workspaceId!,
-			}),
-		onSuccess: () => {
+			api<ReplyResult>(
+				`/api/projects/${projectId}/conversations/${selectedId}/reply`,
+				{
+					method: "POST",
+					body: { content: vars.content, replyId: vars.replyId },
+					workspaceId: workspaceId!,
+				},
+			),
+		onSuccess: ({ emailError, repeated }) => {
 			composer.clear();
-			toast.success("Reply sent");
+			replyAttempt.current = null;
+			if (repeated) {
+				toast.warning("This reply was already saved", {
+					description: "It was not sent a second time.",
+				});
+			} else if (emailError) {
+				toast.warning("Reply saved, but the email was not sent", {
+					description: describeEmailError(emailError),
+				});
+			} else {
+				toast.success("Reply sent");
+			}
 			track(ANALYTICS_EVENTS.replySent);
 			// The reply bumps updatedAt + the preview. Revalidate the HEAD only (not
 			// the whole paginated list): the conversation jumps to the newest page,
@@ -688,8 +720,13 @@ function InboxPageInner() {
 			});
 			return;
 		}
+		const draft = `${selectedId}\n${content}`;
+		if (replyAttempt.current?.draft !== draft) {
+			replyAttempt.current = { draft, replyId: crypto.randomUUID() };
+		}
 		replyMut.mutate({
 			tempId: `temp-${crypto.randomUUID()}`,
+			replyId: replyAttempt.current.replyId,
 			content,
 			createdAt: new Date().toISOString(),
 		});

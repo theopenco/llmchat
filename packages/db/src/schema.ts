@@ -538,6 +538,14 @@ export const readStatus = sqliteTable(
 	(t) => [uniqueIndex("read_status_conv_user").on(t.conversationId, t.userId)],
 );
 
+// Inbound team email already copied to an inbox (migration 0032). Written only
+// through apps/api/src/lib/inbound-once.ts.
+export const inboundForward = sqliteTable("inbound_forward", {
+	id: text().primaryKey(),
+	claimedAt: timestamp().notNull(),
+	doneAt: timestamp(),
+});
+
 export const usageEvent = sqliteTable(
 	"usage_event",
 	{

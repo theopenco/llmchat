@@ -1,0 +1,43 @@
+name: API tests
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: api-tests-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: pnpm/action-setup@v6.1.1
+
+      - uses: actions/setup-node@v7.1.0
+        with:
+          node-version: 24
+          cache: pnpm
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      # Same order as the api's production build: the type check needs the
+      # generated widget bundle.
+      - name: Type-check
+        run: pnpm --filter @llmchat/widget build && pnpm --filter @llmchat/api build
+
+      - name: Test
+        run: pnpm --filter @llmchat/api test
+
+      - name: Test the dashboard
+        run: pnpm --filter @llmchat/dashboard test

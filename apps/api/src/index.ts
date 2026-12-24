@@ -15,7 +15,7 @@ import { billing } from "@/routes/billing";
 import { chat } from "@/routes/chat";
 import { conversations } from "@/routes/conversations";
 import { embed } from "@/routes/embed";
-import { inboundEmail } from "@/routes/inbound-email";
+import { handlePloyEmail, inboundEmail } from "@/routes/inbound-email";
 import { integrations, integrationsPublic } from "@/routes/integrations";
 import { invites } from "@/routes/invites";
 import { members } from "@/routes/members";
@@ -166,6 +166,7 @@ interface ScheduledEvent {
 // default for the two schedules periodForCron already distinguishes.
 export default {
 	fetch: app.fetch,
+	email: handlePloyEmail,
 	async scheduled(event: ScheduledEvent, env: PloyEnv) {
 		if (event.cron.trim() === BILLING_RECONCILE_CRON) {
 			await runBillingReconcile(env);

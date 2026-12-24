@@ -1,6 +1,7 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
+import { toast } from "sonner";
 import { beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { api } from "@/lib/api";
@@ -364,6 +365,73 @@ describe("InboxPage — onboarding redirect guards on the projects fetch outcome
 		await waitFor(() =>
 			expect(routerReplace).toHaveBeenCalledWith("/onboarding"),
 		);
+	});
+});
+
+describe("InboxPage — a reply whose email was refused", () => {
+	it("clears the composer and warns, so the reply is not sent twice", async () => {
+		const answer = vi.mocked(api).getMockImplementation()!;
+		vi.mocked(api).mockImplementation(async (path, opts) =>
+			path.endsWith("/reply")
+				? {
+						ok: true,
+						emailSent: false,
+						emailError: "recipient_rate_limited",
+					}
+				: answer(path, opts),
+		);
+		const user = userEvent.setup();
+		renderInbox();
+		await user.click(await screen.findByText("Bob"));
+		const box = await screen.findByPlaceholderText(/^reply/i);
+		await user.type(box, "On it");
+		await user.click(screen.getByRole("button", { name: /^send/i }));
+
+		await waitFor(() =>
+			expect(toast.warning).toHaveBeenCalledWith(
+				"Reply saved, but the email was not sent",
+				{ description: expect.stringContaining("too many emails") },
+			),
+		);
+		expect(toast.success).not.toHaveBeenCalled();
+		expect(box).toHaveValue("");
+	});
+});
+
+describe("InboxPage — sending a reply again after an error", () => {
+	it("keeps the draft's id, so the api can store it once", async () => {
+		const answer = vi.mocked(api).getMockImplementation()!;
+		const sent: { content: string; replyId: string }[] = [];
+		vi.mocked(api).mockImplementation(async (path, opts) => {
+			if (!path.endsWith("/reply")) return answer(path, opts);
+			sent.push(opts!.body as (typeof sent)[number]);
+			if (sent.length === 1) throw new Error("connection lost");
+			return sent.length === 2 ? { ok: true, repeated: true } : { ok: true };
+		});
+		const user = userEvent.setup();
+		renderInbox();
+		await user.click(await screen.findByText("Bob"));
+		const box = await screen.findByPlaceholderText(/^reply/i);
+		const send = () =>
+			user.click(screen.getByRole("button", { name: /^send/i }));
+		await user.type(box, "On it");
+		await send();
+		await waitFor(() => expect(toast.error).toHaveBeenCalled());
+		expect(box).toHaveValue("On it");
+		await send();
+		await waitFor(() =>
+			expect(toast.warning).toHaveBeenCalledWith(
+				"This reply was already saved",
+				expect.anything(),
+			),
+		);
+		expect(sent[1]).toEqual(sent[0]);
+
+		// The same words as a new reply are a new reply.
+		await user.type(box, "On it");
+		await send();
+		await waitFor(() => expect(sent).toHaveLength(3));
+		expect(sent[2]!.replyId).not.toBe(sent[0]!.replyId);
 	});
 });
 

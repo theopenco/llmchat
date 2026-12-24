@@ -48,6 +48,11 @@ declare module "@meetploy/nextjs" {
 			ADMIN_URL?: string;
 			RESEND_API_KEY: string;
 			RESEND_INBOUND_WEBHOOK_SECRET?: string;
+			// "ploy" sends through the EMAIL binding; anything else uses Resend.
+			EMAIL_PROVIDER?: string;
+			// Team inbox for mail to support@, sales@ and every other address that
+			// is not a reply+ conversation address.
+			SUPPORT_FORWARD_TO?: string;
 			TRUSTED_CLIENT_IP_HEADER?: string;
 			POSTHOG_API_KEY?: string;
 			POSTHOG_HOST?: string;
@@ -86,6 +91,7 @@ declare module "@meetploy/nextjs" {
 		};
 		DB: Database;
 		STATE: StateBinding;
+		EMAIL?: EmailBinding;
 	}
 }
 
@@ -122,6 +128,11 @@ declare global {
 			ADMIN_URL?: string;
 			RESEND_API_KEY: string;
 			RESEND_INBOUND_WEBHOOK_SECRET?: string;
+			// "ploy" sends through the EMAIL binding; anything else uses Resend.
+			EMAIL_PROVIDER?: string;
+			// Team inbox for mail to support@, sales@ and every other address that
+			// is not a reply+ conversation address.
+			SUPPORT_FORWARD_TO?: string;
 			TRUSTED_CLIENT_IP_HEADER?: string;
 			POSTHOG_API_KEY?: string;
 			POSTHOG_HOST?: string;
@@ -160,6 +171,7 @@ declare global {
 		};
 		DB: Database;
 		STATE: StateBinding;
+		EMAIL?: EmailBinding;
 	}
 }
 
