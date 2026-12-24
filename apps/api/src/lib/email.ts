@@ -29,6 +29,28 @@ export function emailErrorCode(err: unknown): string {
 		: "send_failed";
 }
 
+/** Whether the provider answered that it did not take the email. Anything else,
+ * such as a timeout, leaves open whether it went out. */
+export function emailRefused(err: unknown): boolean {
+	const { name, code, status } = (err ?? {}) as {
+		name?: unknown;
+		code?: unknown;
+		status?: unknown;
+	};
+	return name === "EmailError"
+		? typeof code === "string" && code !== "send_failed"
+		: name === "ResendError" &&
+				typeof status === "number" &&
+				status >= 400 &&
+				status < 500;
+}
+
+const resendError = (status: number, detail = "") =>
+	Object.assign(new Error(`Resend error ${status}${detail}`), {
+		name: "ResendError",
+		status,
+	});
+
 /** Remove the angle brackets of a Message-ID header value. */
 export function bareMessageId(value: string) {
 	return value.replace(/[<>]/g, "").trim();
@@ -98,10 +120,10 @@ export async function sendEmail(env: Env, args: SendArgs): Promise<SentEmail> {
 		// credential-bearing send that would put the token in whatever logs the
 		// thrown error, so report the status alone.
 		if (args.sensitive) {
-			throw new Error(`Resend error ${res.status}`);
+			throw resendError(res.status);
 		}
 		const body = await res.text();
-		throw new Error(`Resend error ${res.status}: ${body}`);
+		throw resendError(res.status, `: ${body}`);
 	}
 	return (await res.json()) as { id: string };
 }

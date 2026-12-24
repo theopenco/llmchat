@@ -64,6 +64,7 @@ import { ProjectSwitcher } from "./_components/ProjectSwitcher";
 import { ReplyComposer, type ComposerMode } from "./_components/ReplyComposer";
 import {
 	describeEmailError,
+	emailErrorTitle,
 	type ReplyResult,
 } from "./_components/reply-result";
 import {
@@ -557,10 +558,31 @@ function InboxPageInner() {
 	// Sending the same draft again after an error keeps its id, so a reply that was
 	// stored although the answer got lost is not stored twice.
 	const replyAttempt = useRef<{ draft: string; replyId: string } | null>(null);
+	// The notice can outlive the open conversation, so the reply's own path comes
+	// with it.
+	const replyEmailMut = useMutation({
+		mutationFn: (vars: { path: string; replyId: string }) =>
+			api<ReplyResult>(`${vars.path}/email`, {
+				method: "POST",
+				body: { replyId: vars.replyId },
+				workspaceId: workspaceId!,
+			}),
+		onSuccess: ({ emailError }) => {
+			if (emailError) {
+				toast.warning(emailErrorTitle(emailError), {
+					description: describeEmailError(emailError),
+				});
+			} else {
+				toast.success("Email sent");
+			}
+		},
+		onError: (e) => toast.error(describeApiError(e, "Failed to send email")),
+	});
 	const replyMut = useOptimisticMutation<
 		{
 			tempId: string;
 			replyId: string;
+			path: string;
 			content: string;
 			createdAt: string;
 		},
@@ -569,24 +591,31 @@ function InboxPageInner() {
 		queryKey: ["thread", projectId, selectedId],
 		apply: (prev, vars) => appendOptimisticReply(prev, vars),
 		mutationFn: (vars) =>
-			api<ReplyResult>(
-				`/api/projects/${projectId}/conversations/${selectedId}/reply`,
-				{
-					method: "POST",
-					body: { content: vars.content, replyId: vars.replyId },
-					workspaceId: workspaceId!,
-				},
-			),
-		onSuccess: ({ emailError, repeated }) => {
+			api<ReplyResult>(vars.path, {
+				method: "POST",
+				body: { content: vars.content, replyId: vars.replyId },
+				workspaceId: workspaceId!,
+			}),
+		onSuccess: ({ emailError, repeated, email }, { path, replyId }) => {
 			composer.clear();
 			replyAttempt.current = null;
-			if (repeated) {
+			if (repeated && email === "unsent") {
+				toast.warning("This reply was already saved", {
+					description:
+						"The visitor sees it in the chat, but it was not emailed.",
+					duration: Infinity,
+					action: {
+						label: "Send the email",
+						onClick: () => replyEmailMut.mutate({ path, replyId }),
+					},
+				});
+			} else if (repeated && email !== "sent" && email !== "none") {
 				toast.warning("This reply was already saved", {
 					description:
 						"The visitor sees it in the chat, but it may not have been emailed.",
 				});
 			} else if (emailError) {
-				toast.warning("Reply saved, but the email was not sent", {
+				toast.warning(emailErrorTitle(emailError), {
 					description: describeEmailError(emailError),
 				});
 			} else {
@@ -728,6 +757,7 @@ function InboxPageInner() {
 		replyMut.mutate({
 			tempId: `temp-${crypto.randomUUID()}`,
 			replyId: replyAttempt.current.replyId,
+			path: `/api/projects/${projectId}/conversations/${selectedId}/reply`,
 			content,
 			createdAt: new Date().toISOString(),
 		});

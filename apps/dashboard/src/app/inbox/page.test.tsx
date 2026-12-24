@@ -441,6 +441,59 @@ describe("InboxPage — sending a reply again after an error", () => {
 	});
 });
 
+describe("InboxPage — a reply that was already saved", () => {
+	const sendTwice = async (email: "unsent" | "sent") => {
+		const answer = vi.mocked(api).getMockImplementation()!;
+		const posts: { path: string; body: unknown }[] = [];
+		vi.mocked(api).mockImplementation(async (path, opts) => {
+			if (!/\/reply(\/email)?$/.test(path)) return answer(path, opts);
+			posts.push({ path, body: opts!.body });
+			if (posts.length === 1) throw new Error("connection lost");
+			return posts.length === 2
+				? { ok: true, repeated: true, email }
+				: { ok: true, emailSent: true };
+		});
+		const user = userEvent.setup();
+		renderInbox();
+		await user.click(await screen.findByText("Bob"));
+		await user.type(await screen.findByPlaceholderText(/^reply/i), "On it");
+		const send = () =>
+			user.click(screen.getByRole("button", { name: /^send/i }));
+		await send();
+		await waitFor(() => expect(toast.error).toHaveBeenCalled());
+		await send();
+		return posts;
+	};
+
+	it("offers to send the email that never started", async () => {
+		const posts = await sendTwice("unsent");
+		await waitFor(() => expect(toast.warning).toHaveBeenCalled());
+		const [title, options] = vi.mocked(toast.warning).mock.calls[0];
+		expect(title).toBe("This reply was already saved");
+		const action = options!.action as {
+			label: string;
+			onClick: () => void;
+		};
+		expect(action.label).toBe("Send the email");
+		act(() => action.onClick());
+		await waitFor(() =>
+			expect(toast.success).toHaveBeenCalledWith("Email sent"),
+		);
+		expect(posts[2]).toEqual({
+			path: `${posts[0].path}/email`,
+			body: { replyId: (posts[0].body as { replyId: string }).replyId },
+		});
+	});
+
+	it("offers nothing when the email is out", async () => {
+		await sendTwice("sent");
+		await waitFor(() =>
+			expect(toast.success).toHaveBeenCalledWith("Reply sent"),
+		);
+		expect(toast.warning).not.toHaveBeenCalled();
+	});
+});
+
 describe("InboxPage — internal-note mode routes to the notes endpoint, never /reply", () => {
 	// THE S1 hazard test: if the composer's note mode ever fell through to the
 	// reply mutation, the note would hit /reply — which emails the visitor when

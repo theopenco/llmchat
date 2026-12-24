@@ -16,14 +16,10 @@ import {
 	insertMessage,
 	setEmailMessageId,
 } from "@/lib/messages";
-import {
-	buildReplyToAddress,
-	emailErrorCode,
-	escapeHtml,
-	sendEmail,
-} from "@/lib/email";
+import { buildReplyToAddress, emailErrorCode, escapeHtml } from "@/lib/email";
 import { resolveAccess } from "@/lib/plan";
 import { captureEvent } from "@/lib/posthog";
+import { emailReplyOnce, replyEmailState } from "@/lib/reply-email";
 import {
 	MAX_MATCH_CONVERSATIONS,
 	buildSnippet,
@@ -61,9 +57,9 @@ import {
 } from "@llmchat/db";
 import { ANALYTICS_EVENTS, isPaidPlan, RECAP_ROLES } from "@llmchat/shared";
 
-import type { AppContext } from "@/env";
-import type { SentEmail } from "@/lib/email";
+import type { AppContext, Env } from "@/env";
 import type { MessageRow } from "@/lib/messages";
+import type { ReplyEmailState } from "@/lib/reply-email";
 
 /** A tag as attached to a conversation in list responses. */
 type ConversationTagView = { id: string; name: string; color: string | null };
@@ -137,6 +133,43 @@ const SUGGEST_RATE_MAX = 10;
 const SUGGEST_RATE_WINDOW = 5 * 60;
 const SUGGEST_DAILY_MAX = 200;
 const SUGGEST_DAILY_WINDOW = 24 * 60 * 60;
+
+/** Email a stored reply to the visitor, at most once. A failure is part of the
+ * answer, not an error: the visitor has the reply in the chat, and an error
+ * would make the operator send it a second time. */
+async function emailReply(
+	env: Env,
+	proj: { inboundEmailLocal: string },
+	to: string,
+	reply: Pick<MessageRow, "id" | "content" | "emailMessageId">,
+): Promise<{ emailSent: boolean; emailError?: string }> {
+	const result = await emailReplyOnce(env, reply.id, {
+		to,
+		subject: "Re: your support conversation",
+		html: `<p>${escapeHtml(reply.content)}</p>`,
+		text: reply.content,
+		replyTo: buildReplyToAddress(env, proj.inboundEmailLocal),
+		headers: { "Message-ID": `<${reply.emailMessageId}>` },
+	});
+	if (result.state !== "sent") {
+		return {
+			emailSent: false,
+			emailError:
+				result.state === "unconfirmed"
+					? "unconfirmed"
+					: emailErrorCode(result.error),
+		};
+	}
+	if (result.email?.messageId) {
+		try {
+			await setEmailMessageId(env, reply.id, result.email.messageId);
+		} catch (err) {
+			// Replies still match by sender address.
+			console.error("reply: storing the Message-ID failed", err);
+		}
+	}
+	return { emailSent: true };
+}
 
 /**
  * The visitor's clientId is a CREDENTIAL, not metadata: the public /v1/chat
@@ -725,8 +758,15 @@ export const conversations = new Hono<AppContext>()
 					emailMessageId: messageId,
 				}));
 			} catch (err) {
-				if (err instanceof DuplicateMessageError) {
-					return c.json({ ok: true, repeated: true });
+				if (err instanceof DuplicateMessageError && replyId) {
+					let email: ReplyEmailState | "none" = "none";
+					if (conv.email) {
+						email = await replyEmailState(
+							c.env,
+							await stableRowId("reply", conv.id, userId, replyId),
+						);
+					}
+					return c.json({ ok: true, repeated: true, email });
 				}
 				throw err;
 			}
@@ -766,36 +806,60 @@ export const conversations = new Hono<AppContext>()
 			if (!conv.email) {
 				return c.json({ ok: true, emailSent: false });
 			}
-			let sent: SentEmail;
-			try {
-				sent = await sendEmail(c.env, {
-					to: conv.email,
-					subject: `Re: your support conversation`,
-					html: `<p>${escapeHtml(content)}</p>`,
-					text: content,
-					replyTo: buildReplyToAddress(c.env, proj.inboundEmailLocal),
-					headers: { "Message-ID": `<${messageId}>` },
-				});
-			} catch (err) {
-				// The reply is stored and the visitor sees it in the widget. An error
-				// here would make the operator send it a second time.
-				console.error("reply: email not sent", err);
-				return c.json({
-					ok: true,
-					emailSent: false,
-					emailError: emailErrorCode(err),
-				});
-			}
-			if (sent.messageId) {
-				try {
-					await setEmailMessageId(c.env, row.id, sent.messageId);
-				} catch (err) {
-					// Replies still match by sender address.
-					console.error("reply: storing the Message-ID failed", err);
-				}
-			}
+			return c.json({
+				ok: true,
+				...(await emailReply(c.env, proj, conv.email, row)),
+			});
+		},
+	)
+	// "Send the email" for a reply whose request broke off before its email was
+	// started. Takes the stored text, never one from the client.
+	.post(
+		"/projects/:projectId/conversations/:id/reply/email",
+		zValidator("json", z.object({ replyId: z.uuid() })),
+		async (c) => {
+			const { projectId, id } = c.req.param();
+			const { replyId } = c.req.valid("json");
+			const workspaceId = c.get("workspaceId");
 
-			return c.json({ ok: true, emailSent: true });
+			const proj = await db(c.env).query.project.findFirst({
+				where: (pt, { and: a, eq: e }) =>
+					a(e(pt.id, projectId), e(pt.workspaceId, workspaceId)),
+			});
+			if (!proj) {
+				return c.json({ error: "not found" }, 404);
+			}
+			const conv = await db(c.env).query.conversation.findFirst({
+				where: (ct, { and: a, eq: e }) =>
+					a(e(ct.id, id), e(ct.projectId, projectId)),
+			});
+			if (!conv) {
+				return c.json({ error: "not found" }, 404);
+			}
+			const rowId = await stableRowId(
+				"reply",
+				conv.id,
+				c.get("userId"),
+				replyId,
+			);
+			const row = await db(c.env).query.message.findFirst({
+				where: (mt, { and: a, eq: e }) =>
+					a(
+						e(mt.id, rowId),
+						e(mt.conversationId, conv.id),
+						e(mt.role, "admin"),
+					),
+			});
+			if (!row) {
+				return c.json({ error: "not found" }, 404);
+			}
+			if (!conv.email) {
+				return c.json({ ok: true, emailSent: false });
+			}
+			return c.json({
+				ok: true,
+				...(await emailReply(c.env, proj, conv.email, row)),
+			});
 		},
 	)
 	// Assignment (#96, docs/goals/assignment.md): workflow metadata ONLY — it is
