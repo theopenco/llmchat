@@ -9,6 +9,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { db } from "@/lib/db";
 import { sendEmail } from "@/lib/email";
+import { stableRowId } from "@/lib/stable-id";
 import { applyMigrations, makeProxy } from "@/test/sqlite-rig";
 
 import { conversations } from "./conversations";
@@ -506,21 +507,27 @@ describe("a visitor's reply through both providers", () => {
 	});
 });
 
-describe("an operator's reply Ploy refuses to email", () => {
+describe("an operator's reply by email", () => {
 	const refusal = (code: string) =>
 		Object.assign(new Error(code), { name: "EmailError", code });
-	const reply = async (env: Env, content: string, replyId?: string) => {
+	const post = async (env: Env, path: string, body: object) => {
 		const res = await conversations.request(
-			"/projects/p1/conversations/new/reply",
+			`/projects/p1/conversations/new/${path}`,
 			{
 				method: "POST",
 				headers: { "x-workspace-id": "w1", "content-type": "application/json" },
-				body: JSON.stringify({ content, replyId }),
+				body: JSON.stringify(body),
 			},
 			env,
 		);
 		return { status: res.status, body: await res.json() };
 	};
+	const reply = (env: Env, content: string, replyId?: string) =>
+		post(env, "reply", { content, replyId });
+	/** The inbox's "Send the email" button. */
+	const sendTheEmail = async (env: Env, replyId: string) =>
+		(await post(env, "reply/email", { replyId })).body;
+	const accepted = { id: "e1", messageId: "<e1@email.amazonses.com>" };
 	const replies = () =>
 		sqlite
 			.prepare(
@@ -528,7 +535,9 @@ describe("an operator's reply Ploy refuses to email", () => {
 			)
 			.all()
 			.map((r) => (r as { content: string }).content);
-	const withPloy = (send: () => Promise<unknown>) => {
+	const withPloy = (
+		send: (message: { to: string; text: string }) => Promise<unknown>,
+	) => {
 		const env = makeEnv({ EMAIL_PROVIDER: "ploy" });
 		env.EMAIL = { send } as unknown as EmailBinding;
 		return env;
@@ -561,6 +570,7 @@ describe("an operator's reply Ploy refuses to email", () => {
 		expect((await reply(env, "Reply 11", id)).body).toEqual({
 			ok: true,
 			repeated: true,
+			email: "unsent",
 		});
 		expect(replies()).toEqual(
 			Array.from({ length: 11 }, (_, i) => `Reply ${i + 1}`),
@@ -576,6 +586,112 @@ describe("an operator's reply Ploy refuses to email", () => {
 			body: { ok: true, emailSent: false, emailError: "recipient_suppressed" },
 		});
 		expect(replies()).toEqual(["Hello"]);
+	});
+
+	it("is sent by the button when the first request broke off before its email, and only once", async () => {
+		const id = crypto.randomUUID();
+		sqlite
+			.prepare(
+				"INSERT INTO message (id,conversation_id,role,content,sequence,email_message_id) VALUES (?,'new','admin','On it',50,'m1@clankersupport.com')",
+			)
+			.run(await stableRowId("reply", "new", "u1", id));
+		const send = vi.fn<(message: { text: string }) => Promise<unknown>>(
+			async () => accepted,
+		);
+		const env = withPloy(send);
+		expect((await reply(env, "On it", id)).body).toEqual({
+			ok: true,
+			repeated: true,
+			email: "unsent",
+		});
+		expect(send).not.toHaveBeenCalled();
+
+		await Promise.all([sendTheEmail(env, id), sendTheEmail(env, id)]);
+		expect(await sendTheEmail(env, id)).toEqual({ ok: true, emailSent: true });
+		expect(send).toHaveBeenCalledTimes(1);
+		expect(send.mock.calls[0][0].text).toBe("On it");
+		expect((await reply(env, "On it", id)).body).toEqual({
+			ok: true,
+			repeated: true,
+			email: "sent",
+		});
+		expect(replies()).toEqual(["On it"]);
+	});
+
+	it("is not sent a second time when the first email went out but its answer got lost", async () => {
+		// Ploy gives up after 30 seconds; the email can be out all the same.
+		const send = vi.fn(async () => {
+			throw Object.assign(new Error("temporarily unavailable"), {
+				name: "PloyServiceUnavailableError",
+				status: 503,
+			});
+		});
+		const env = withPloy(send);
+		const id = crypto.randomUUID();
+		const unconfirmed = {
+			ok: true,
+			emailSent: false,
+			emailError: "unconfirmed",
+		};
+		expect((await reply(env, "On it", id)).body).toEqual(unconfirmed);
+		// Not even much later: this claim does not run out.
+		sqlite.exec("UPDATE inbound_forward SET claimed_at = 1");
+		expect((await reply(env, "On it", id)).body).toEqual({
+			ok: true,
+			repeated: true,
+			email: "unconfirmed",
+		});
+		expect(await sendTheEmail(env, id)).toEqual(unconfirmed);
+		expect(send).toHaveBeenCalledTimes(1);
+	});
+
+	it("is not sent by the button while the first request still sends", async () => {
+		let finish!: () => void;
+		const send = vi.fn(async () => {
+			await new Promise<void>((r) => (finish = r));
+			return accepted;
+		});
+		const env = withPloy(send);
+		const id = crypto.randomUUID();
+		const first = reply(env, "On it", id);
+		await vi.waitFor(() => expect(send).toHaveBeenCalled());
+		expect(await sendTheEmail(env, id)).toMatchObject({ emailSent: false });
+		finish();
+		expect((await first).body).toEqual({ ok: true, emailSent: true });
+		expect(send).toHaveBeenCalledTimes(1);
+	});
+
+	it("can be sent by the button after a refusal", async () => {
+		const send = vi.fn(async (): Promise<unknown> => accepted);
+		send.mockRejectedValueOnce(refusal("recipient_rate_limited"));
+		const env = withPloy(send);
+		const id = crypto.randomUUID();
+		await reply(env, "On it", id);
+		expect(await sendTheEmail(env, id)).toEqual({ ok: true, emailSent: true });
+		expect(await sendTheEmail(env, id)).toEqual({ ok: true, emailSent: true });
+		expect(send).toHaveBeenCalledTimes(2);
+	});
+
+	it("is kept but not emailed when the claim cannot be stored", async () => {
+		sqlite.exec("DROP TABLE inbound_forward");
+		const send = vi.fn(async () => accepted);
+		expect((await reply(withPloy(send), "On it")).body).toEqual({
+			ok: true,
+			emailSent: false,
+			emailError: "send_failed",
+		});
+		expect(send).not.toHaveBeenCalled();
+		expect(replies()).toEqual(["On it"]);
+	});
+
+	it("has no email to send for a reply nobody stored", async () => {
+		const send = vi.fn(async () => accepted);
+		expect(
+			await post(withPloy(send), "reply/email", {
+				replyId: crypto.randomUUID(),
+			}),
+		).toMatchObject({ status: 404 });
+		expect(send).not.toHaveBeenCalled();
 	});
 });
 
