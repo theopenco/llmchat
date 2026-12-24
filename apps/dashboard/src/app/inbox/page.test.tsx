@@ -422,7 +422,7 @@ describe("InboxPage — sending a reply again after an error", () => {
 		await waitFor(() =>
 			expect(toast.warning).toHaveBeenCalledWith(
 				"This reply was already saved",
-				expect.anything(),
+				{ description: expect.stringContaining("may not have been emailed") },
 			),
 		);
 		expect(sent[1]).toEqual(sent[0]);

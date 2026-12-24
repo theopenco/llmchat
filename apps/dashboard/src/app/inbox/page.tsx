@@ -582,7 +582,8 @@ function InboxPageInner() {
 			replyAttempt.current = null;
 			if (repeated) {
 				toast.warning("This reply was already saved", {
-					description: "It was not sent a second time.",
+					description:
+						"The visitor sees it in the chat, but it may not have been emailed.",
 				});
 			} else if (emailError) {
 				toast.warning("Reply saved, but the email was not sent", {

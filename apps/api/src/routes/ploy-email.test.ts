@@ -326,6 +326,32 @@ describe("team mail through both providers", () => {
 		expect(delivered.sort()).toEqual(EVERYONE);
 	});
 
+	it("is not taken over while a slow send still runs", async () => {
+		vi.useFakeTimers({ toFake: ["Date", "setInterval", "clearInterval"] });
+		const slow = ployMessage();
+		let finish = () => {};
+		slow.forward.mockImplementation(
+			(rcpt) =>
+				new Promise<void>((resolve) => {
+					finish = () => {
+						delivered.push(rcpt);
+						resolve();
+					};
+				}),
+		);
+		const first = handlePloyEmail(slow, shared, { waitUntil: vi.fn() });
+		await vi.waitFor(() => expect(slow.forward).toHaveBeenCalled());
+
+		for (let seconds = 0; seconds < 300; seconds += 30) {
+			await vi.advanceTimersByTimeAsync(30_000);
+		}
+		await expect(viaPloy()).rejects.toThrow(/another run/);
+		finish();
+		await first;
+		await viaPloy();
+		expect(delivered.sort()).toEqual(EVERYONE);
+	});
+
 	it("treats another Message-ID as another email", async () => {
 		await viaPloy();
 		await viaPloy({ id: "<in-2@visitor.example>" });
