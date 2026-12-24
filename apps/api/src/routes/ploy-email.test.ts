@@ -86,6 +86,26 @@ describe("handlePloyEmail", () => {
 		expect(again.forward).not.toHaveBeenCalled();
 	});
 
+	it("also copies team mail to the addresses in the code", async () => {
+		const send = vi.fn(async (_options: EmailSendOptions) => ({
+			id: "e1",
+			messageId: "<abc@email.amazonses.com>",
+		}));
+		const env = makeEnv({ SUPPORT_FORWARD_TO: TEAM, EMAIL_PROVIDER: "ploy" });
+		env.EMAIL = { send } as unknown as EmailBinding;
+		await handlePloyEmail(
+			makeMessage("support@clankersupport.com"),
+			env,
+			ctx,
+		);
+		expect(send).toHaveBeenCalledTimes(2);
+		for (const [options] of send.mock.calls) {
+			expect(options.to).not.toBe(TEAM);
+			expect(options.replyTo).toBe("visitor@example.org");
+			expect(options.text).toContain("Still waiting");
+		}
+	});
+
 	it("throws without a team inbox, so Ploy keeps the mail and retries", async () => {
 		const message = makeMessage("support@clankersupport.com");
 		await expect(handlePloyEmail(message, makeEnv({}), ctx)).rejects.toThrow(

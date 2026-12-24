@@ -112,7 +112,11 @@ function getHeader(
  * logged. Reply-To is set to the original sender so replying from a personal
  * inbox goes to the visitor, not back at the webhook.
  */
-async function forwardInboundCopy(env: Env, email: InboundEmail) {
+async function forwardInboundCopy(
+	env: Env,
+	email: InboundEmail,
+	recipients: string[],
+) {
 	const meta = `From: ${email.from ?? "unknown"}\nTo: ${(email.to ?? []).join(", ") || "unknown"}`;
 	const text = `${meta}\n\n${email.text ?? "(no text body)"}`;
 	const metaHtml = `<p style="color:#666;font-size:12px;margin:0 0 8px">${escapeHtml(meta).replace(/\n/g, "<br>")}</p><hr>`;
@@ -120,7 +124,7 @@ async function forwardInboundCopy(env: Env, email: InboundEmail) {
 		metaHtml +
 		(email.html ?? `<pre>${escapeHtml(email.text ?? "(no text body)")}</pre>`);
 	const results = await Promise.allSettled(
-		FORWARD_INBOUND_TO.map((to) =>
+		recipients.map((to) =>
 			sendEmail(env, {
 				to,
 				subject: `Fwd: ${email.subject ?? "(no subject)"}`,
@@ -133,7 +137,7 @@ async function forwardInboundCopy(env: Env, email: InboundEmail) {
 	for (const [i, r] of results.entries()) {
 		if (r.status === "rejected") {
 			console.error(
-				`[inbound-email] forward to ${FORWARD_INBOUND_TO[i]} failed`,
+				`[inbound-email] forward to ${recipients[i]} failed`,
 				r.reason,
 			);
 		}
@@ -339,8 +343,9 @@ async function threadOnce(
 /**
  * Ploy Email delivers here, once per recipient, for the addresses under
  * `email.receive` in ploy.yaml. A reply+ address goes into its conversation,
- * every other address to the team inbox. Ploy relays the team's answer back
- * from the address the customer wrote to. Throwing makes Ploy try again.
+ * every other address to the team inbox, with a copy to FORWARD_INBOUND_TO.
+ * Ploy relays the team inbox's answer back from the address the customer wrote
+ * to. Throwing makes Ploy try again.
  */
 export async function handlePloyEmail(
 	incoming: PloyEmailMessage,
@@ -370,6 +375,18 @@ export async function handlePloyEmail(
 		} catch (err) {
 			await releaseInbound(env, "forward", email);
 			throw err;
+		}
+		// The addresses above keep their copy. Best-effort: the team inbox has the
+		// mail already, and failing here would make Ploy deliver it twice.
+		try {
+			const { text, html } = await PostalMime.parse(incoming.raw);
+			await forwardInboundCopy(
+				env,
+				{ ...email, text, html },
+				FORWARD_INBOUND_TO,
+			);
+		} catch (err) {
+			console.error("[inbound-email] copying to the team failed", err);
 		}
 		return;
 	}
@@ -443,7 +460,12 @@ export const inboundEmail = new Hono<AppContext>().post(
 		// project/conversation matching — team mail must always redirect.
 		const forwarded = isForwardTrigger(full);
 		if (forwarded && (await claimInbound(c.env, "forward", full))) {
-			await forwardInboundCopy(c.env, full);
+			const teamInbox = c.env.vars.SUPPORT_FORWARD_TO?.trim();
+			await forwardInboundCopy(
+				c.env,
+				full,
+				teamInbox ? [...FORWARD_INBOUND_TO, teamInbox] : FORWARD_INBOUND_TO,
+			);
 		}
 		// Once forwarded, the delivery is fully handled no matter what the
 		// threading below decides — a non-2xx would make Resend retry, and every
