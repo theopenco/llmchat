@@ -10,6 +10,17 @@ db:
 state:
   STATE: llmchat_state
 
+# Ploy Email. Receiving at the whole domain covers reply+<project>@ and every
+# team address; src/routes/inbound-email.ts tells them apart. The deployment
+# fails unless receiving is on for the domain under Email in the dashboard.
+email:
+  binding: EMAIL
+  from: "contact@clankersupport.com"
+  allowed_from:
+    - "*@clankersupport.com"
+  receive:
+    - "*@clankersupport.com"
+
 # Cron triggers. Every expression MUST stay in sync with the constant the
 # scheduled handler matches it against (src/index.ts routes by event.cron).
 cron:
