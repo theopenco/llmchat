@@ -38,7 +38,7 @@ vi.mock("@/lib/posthog", () => ({
 }));
 
 const TEAM = "team@example.com";
-const COPIES = ["contact@luca-steeb.com", "haythamchhilif@gmail.com"];
+const COPIES = ["contact@llmgateway.io"];
 const EVERYONE = [...COPIES, TEAM].sort();
 const SUPPORT = "support@clankersupport.com";
 const REPLY = "reply+in1@clankersupport.com";
@@ -297,6 +297,21 @@ describe("team mail through both providers", () => {
 		expect(delivered.sort()).toEqual(EVERYONE);
 	});
 
+	it.each(["resend", "ploy"])(
+		"goes to contact@llmgateway.io once and to nobody else when that is the team inbox, first: %s",
+		async (first) => {
+			shared = makeEnv({ SUPPORT_FORWARD_TO: "contact@llmgateway.io" });
+			if (first === "resend") {
+				expect((await viaResend()).status).toBe(200);
+				await viaPloy();
+			} else {
+				await viaPloy();
+				expect((await viaResend()).status).toBe(200);
+			}
+			expect(delivered).toEqual(["contact@llmgateway.io"]);
+		},
+	);
+
 	it("is not lost when Resend cannot send: Ploy's copy goes out", async () => {
 		refused = new Set([TEAM]);
 		const res = await viaResend({ idInHeaders: true });
@@ -379,7 +394,7 @@ describe("team mail through both providers", () => {
 	it("treats another Message-ID as another email", async () => {
 		await viaPloy();
 		await viaPloy({ id: "<in-2@visitor.example>" });
-		expect(delivered).toHaveLength(6);
+		expect(delivered).toHaveLength(4);
 	});
 
 	it("still goes out when the table is missing", async () => {
