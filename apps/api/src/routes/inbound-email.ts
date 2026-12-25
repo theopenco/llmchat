@@ -17,18 +17,16 @@ import type { AppContext, Env } from "@/env";
 import type { OnceResult } from "@/lib/inbound-once";
 import type { CaptureInput } from "@/lib/posthog";
 
-// Stopgap shared inbox: until a real team mailbox exists, mail the inbound
-// domain receives for ANY team address — every local part that is not a
-// reply+ conversation address (contact@, support@, hello@, …) — is copied to
-// these personal addresses, always, before and regardless of conversation
-// threading. Once forwarded, the delivery is acknowledged with a 200 even
+// Mail the inbound domain receives for ANY team address — every local part that
+// is not a reply+ conversation address (contact@, support@, hello@, …) — is
+// copied to these addresses, always, before and regardless of conversation
+// threading. SUPPORT_FORWARD_TO is the team inbox; an address that is also
+// listed here gets one copy, and without that setting the list still catches
+// the mail. Once forwarded, the delivery is acknowledged with a 200 even
 // when threading fails: a non-2xx makes Resend retry, and every retry would
 // re-forward a duplicate copy.
 const FORWARD_INBOUND_DOMAIN = "clankersupport.com";
-const FORWARD_INBOUND_TO = [
-	"haythamchhilif@gmail.com",
-	"contact@luca-steeb.com",
-];
+const FORWARD_INBOUND_TO = ["contact@llmgateway.io"];
 
 /** Reply addresses of mail Ploy forwarded (`support+ploy-<token>@…`). Ploy
  * passes the team's answer on to the customer itself. */
@@ -50,6 +48,11 @@ function teamInbox(env: Env): string | null {
 		return null;
 	}
 	return address;
+}
+
+/** The addresses in the code that are not the team inbox already. */
+function extraCopies(team: string | null): string[] {
+	return FORWARD_INBOUND_TO.filter((to) => to !== team?.toLowerCase());
 }
 
 /**
@@ -374,7 +377,7 @@ export async function handlePloyEmail(
 			await forwardCopies(
 				env,
 				{ ...email, ...(await parseRaw(incoming.raw)) },
-				FORWARD_INBOUND_TO,
+				extraCopies(team),
 				id,
 			);
 		} catch (err) {
@@ -454,16 +457,15 @@ export const inboundEmail = new Hono<AppContext>().post(
 		}
 		const onceId = team ? inboundEmailId(full) : null;
 
-		// Copy team-address mail to the team's personal inboxes (stopgap until a
-		// shared mailbox exists). This runs unconditionally, before any
-		// project/conversation matching — team mail must always redirect.
+		// Copy team-address mail to the team inbox. This runs unconditionally,
+		// before any project/conversation matching — team mail must always redirect.
 		const forwarded = isForwardTrigger(full);
 		let teamMissed = false;
 		if (forwarded) {
 			const copies = await forwardCopies(
 				c.env,
 				full,
-				team ? [...FORWARD_INBOUND_TO, team] : FORWARD_INBOUND_TO,
+				[...extraCopies(team), ...(team ? [team] : [])],
 				onceId,
 			);
 			teamMissed = team !== null && !copies.get(team)?.ok;

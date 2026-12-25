@@ -104,7 +104,7 @@ describe("inbound-email webhook — signature required (fail-closed)", () => {
 		expect(res.status).toBe(404);
 	});
 
-	it("forwards contact@ mail to the stopgap team inboxes and acks with 200", async () => {
+	it("forwards contact@ mail to the team inbox only and acks with 200", async () => {
 		// Mail to the contact address matches no conversation but must be copied
 		// to the team and then ACKNOWLEDGED — a non-2xx makes Resend retry, and
 		// every retry re-forwards a duplicate copy. RFC-5322 display-name form
@@ -148,12 +148,7 @@ describe("inbound-email webhook — signature required (fail-closed)", () => {
 			const recipients = sends.map(
 				([, init]) => JSON.parse((init as RequestInit).body as string).to,
 			);
-			expect(recipients).toEqual(
-				expect.arrayContaining([
-					"haythamchhilif@gmail.com",
-					"contact@luca-steeb.com",
-				]),
-			);
+			expect(recipients).toEqual(["contact@llmgateway.io"]);
 			const payload = JSON.parse(
 				(sends[0]![1] as RequestInit).body as string,
 			) as { subject: string; reply_to: string };
@@ -164,16 +159,14 @@ describe("inbound-email webhook — signature required (fail-closed)", () => {
 		}
 	});
 
-	it("still acks when Resend rejects one forward recipient", async () => {
+	it("still acks when Resend rejects the forward", async () => {
 		// A forward failure is logged, not fatal: the delivery is still acked
-		// (retrying would duplicate the copy that DID send), and the second
-		// recipient still gets its copy.
-		const fetchMock = vi.fn().mockImplementation((_url, init) => {
-			const to = JSON.parse((init as RequestInit).body as string).to as string;
-			return to === "haythamchhilif@gmail.com"
-				? Promise.resolve(new Response("boom", { status: 500 }))
-				: Promise.resolve(new Response(JSON.stringify({ id: "email_2" })));
-		});
+		// (Resend would retry it, and with it every copy that DID send).
+		const fetchMock = vi
+			.fn()
+			.mockImplementation(() =>
+				Promise.resolve(new Response("boom", { status: 500 })),
+			);
 		vi.stubGlobal("fetch", fetchMock);
 		try {
 			const secret = `whsec_${btoa("inbound-webhook-signing-key-0001")}`;
@@ -205,7 +198,7 @@ describe("inbound-email webhook — signature required (fail-closed)", () => {
 				fetchMock.mock.calls.filter(
 					([url]) => url === "https://api.resend.com/emails",
 				),
-			).toHaveLength(2);
+			).toHaveLength(1);
 		} finally {
 			vi.unstubAllGlobals();
 		}
@@ -257,7 +250,7 @@ describe("inbound-email webhook — signature required (fail-closed)", () => {
 				fetchMock.mock.calls.filter(
 					([url]) => url === "https://api.resend.com/emails",
 				),
-			).toHaveLength(2);
+			).toHaveLength(1);
 		} finally {
 			vi.unstubAllGlobals();
 		}
@@ -305,7 +298,7 @@ describe("inbound-email webhook — signature required (fail-closed)", () => {
 				fetchMock.mock.calls.filter(
 					([url]) => url === "https://api.resend.com/emails",
 				),
-			).toHaveLength(2);
+			).toHaveLength(1);
 		} finally {
 			vi.unstubAllGlobals();
 		}
