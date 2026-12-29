@@ -11,7 +11,7 @@ vi.mock("@/lib/db", () => ({ db: vi.fn() }));
 
 import { db } from "@/lib/db";
 
-import { insertMessage } from "./messages";
+import { DuplicateMessageError, insertMessage } from "./messages";
 
 import type { Env } from "@/env";
 
@@ -35,7 +35,8 @@ const UNIQUE_ERR = new Error(
 function mockDb({
 	failInserts = 0,
 	error = UNIQUE_ERR,
-}: { failInserts?: number; error?: Error } = {}) {
+	storedId = false,
+}: { failInserts?: number; error?: Error; storedId?: boolean } = {}) {
 	let attempts = 0;
 	const inserted: Record<string, unknown>[] = [];
 	const values = vi.fn((row: Record<string, unknown>) => {
@@ -56,11 +57,17 @@ function mockDb({
 		setPayloads.push(payload);
 		return { where: () => ({ returning: bumpReturning }) };
 	});
+	// The duplicate-id probe: insertMessage runs this ONLY after a unique
+	// violation when an explicit id was supplied. `storedId` says whether that
+	// id is already in the table (a genuine repeat) or not (a sequence race).
+	const selectWhere = vi.fn(async () => (storedId ? [{ id: "m1" }] : []));
+	const select = vi.fn(() => ({ from: () => ({ where: selectWhere }) }));
 	vi.mocked(db).mockReturnValue({
 		insert: () => ({ values }),
 		update: () => ({ set }),
+		select,
 	} as unknown as ReturnType<typeof db>);
-	return { values, set, setPayloads, bumpReturning, inserted };
+	return { values, set, setPayloads, bumpReturning, inserted, select };
 }
 
 let errorSpy: ReturnType<typeof vi.spyOn>;
@@ -140,5 +147,49 @@ describe("insertMessage", () => {
 		expect(values).toHaveBeenCalledTimes(1);
 		expect(errorSpy).not.toHaveBeenCalled();
 		expect(bumpReturning).not.toHaveBeenCalled();
+	});
+
+	// The explicit id (from stableRowId) is how inbound email and a repeated
+	// reply request stay idempotent: it must reach the INSERT verbatim, and a
+	// unique violation on a stored id is a genuine REPEAT (DuplicateMessageError,
+	// no retry), not the sequence race the plain retry path handles.
+	it("passes an explicit id through to the INSERT", async () => {
+		const { inserted } = mockDb();
+		await insertMessage(ENV, { ...INPUT, id: "fixed-id" });
+		expect(inserted[0].id).toBe("fixed-id");
+	});
+
+	it("omits the id key entirely when none is given", async () => {
+		const { inserted } = mockDb();
+		await insertMessage(ENV, INPUT);
+		expect(inserted[0]).not.toHaveProperty("id");
+	});
+
+	it("throws DuplicateMessageError — no retry, no bump — when the id already exists", async () => {
+		const { values, select, bumpReturning } = mockDb({
+			failInserts: 1,
+			storedId: true,
+		});
+		await expect(
+			insertMessage(ENV, { ...INPUT, id: "dupe" }),
+		).rejects.toBeInstanceOf(DuplicateMessageError);
+		// The first insert failed; the id probe found the row; we do NOT insert
+		// again (that is what keeps a re-delivered email from landing twice).
+		expect(values).toHaveBeenCalledTimes(1);
+		expect(select).toHaveBeenCalledTimes(1);
+		expect(bumpReturning).not.toHaveBeenCalled();
+	});
+
+	it("still retries once when an id is given but the collision was on sequence, not the id", async () => {
+		const { values, select, bumpReturning } = mockDb({
+			failInserts: 1,
+			storedId: false,
+		});
+		const out = await insertMessage(ENV, { ...INPUT, id: "fresh" });
+		// Probe found nothing → the unique violation was a sequence race → retry.
+		expect(select).toHaveBeenCalledTimes(1);
+		expect(values).toHaveBeenCalledTimes(2);
+		expect(out.row).toMatchObject({ id: "m1" });
+		expect(bumpReturning).toHaveBeenCalledTimes(1);
 	});
 });
