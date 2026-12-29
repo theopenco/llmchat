@@ -22,7 +22,7 @@ import {
 	type ServerSocket,
 } from "@/lib/voice-relay";
 
-import { sql } from "@llmchat/db";
+import { eq, sql, usageEvent } from "@llmchat/db";
 import { ANALYTICS_EVENTS } from "@llmchat/shared";
 
 import type { AppContext } from "@/env";
@@ -39,8 +39,8 @@ import type { AppContext } from "@/env";
 
 const TICKET_SECONDS = 60;
 
-// A call costs realtime-audio money on the shared operator key (the gateway
-// stops one at 10 dollars or an hour), so the limits are far tighter than
+// A call costs realtime-audio money on the shared operator key (the relay ends
+// one after 10 minutes), so the limits are far tighter than
 // chat's and fail closed. A visitor redials once or twice at most. The visitor
 // id is chosen by the browser and the address can be rotated, so what really
 // bounds the spend are the site and workspace limits below.
@@ -391,6 +391,8 @@ export async function voiceCall(c: Context<AppContext>): Promise<Response> {
 		console.error("voice: realtime connect failed", err);
 	}
 	if (!gateway) {
+		// No call took place, so it must not use up one of the site's.
+		await db(c.env).delete(usageEvent).where(eq(usageEvent.id, ticket));
 		return c.json({ error: "voice unavailable" }, 502);
 	}
 

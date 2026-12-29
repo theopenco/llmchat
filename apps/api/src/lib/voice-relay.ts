@@ -11,6 +11,17 @@ const REALTIME_VOICE = "marin";
 const TRANSCRIPTION_MODEL = "gpt-4o-transcribe";
 const PCM = { type: "audio/pcm", rate: 24_000 };
 
+/** A support call that runs longer is stuck or abuse. */
+export const MAX_CALL_MS = 10 * 60_000;
+/** Nothing from either side: muted and forgotten, or a dead connection. */
+export const IDLE_MS = 2 * 60_000;
+/** Base64 characters. The widget's largest frame is about half of it. */
+export const MAX_FRAME_CHARS = 65_536;
+/** One second of 24 kHz PCM16 in base64. */
+const CHARS_PER_SECOND = 64_000;
+/** Sound may run this far ahead of the clock, for bursts on a bad network. */
+const AHEAD_SECONDS = 10;
+
 /** workerd's WebSocket; the DOM type has no accept(). */
 export interface ServerSocket {
 	accept(): void;
@@ -63,11 +74,15 @@ export function relayVoiceCall(
 	const toGateway = (event: unknown) => gateway.send(JSON.stringify(event));
 	let configured = false;
 	let ended = false;
+	const startedAt = Date.now();
+	let audioChars = 0;
 	const end = () => {
 		if (ended) {
 			return;
 		}
 		ended = true;
+		clearTimeout(maxTimer);
+		clearTimeout(idleTimer);
 		for (const socket of [browser, gateway]) {
 			try {
 				socket.close();
@@ -77,7 +92,18 @@ export function relayVoiceCall(
 		}
 	};
 
+	const maxTimer = setTimeout(end, MAX_CALL_MS);
+	let idleTimer = setTimeout(end, IDLE_MS);
+	const active = () => {
+		clearTimeout(idleTimer);
+		idleTimer = setTimeout(end, IDLE_MS);
+	};
+
 	browser.addEventListener("message", ({ data }) => {
+		if (typeof data === "string" && data.length > MAX_FRAME_CHARS) {
+			end();
+			return;
+		}
 		const event = parseEvent(data);
 		// Sound is the only thing a browser may send, rebuilt field by field.
 		if (
@@ -88,6 +114,15 @@ export function relayVoiceCall(
 		) {
 			return;
 		}
+		// Sound sent faster than it can be spoken would fit hours of paid audio
+		// into the time limit.
+		audioChars += event.audio.length;
+		const seconds = (Date.now() - startedAt) / 1000 + AHEAD_SECONDS;
+		if (audioChars > seconds * CHARS_PER_SECOND) {
+			end();
+			return;
+		}
+		active();
 		toGateway({ type: "input_audio_buffer.append", audio: event.audio });
 	});
 
@@ -96,6 +131,7 @@ export function relayVoiceCall(
 		if (ended || !event) {
 			return;
 		}
+		active();
 		if (!String(event.type).startsWith("session.")) {
 			browser.send(data as string);
 			return;
