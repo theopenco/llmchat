@@ -13,7 +13,8 @@ const PCM = { type: "audio/pcm", rate: 24_000 };
 
 /** A support call that runs longer is stuck or abuse. */
 export const MAX_CALL_MS = 10 * 60_000;
-/** Nothing from either side: muted and forgotten, or a dead connection. */
+/** Nobody speaks. An open microphone sends frames in a silent room too, so
+ * only the gateway's events count: it reports speech and answers. */
 export const IDLE_MS = 2 * 60_000;
 /** Base64 characters. The widget's largest frame is about half of it. */
 export const MAX_FRAME_CHARS = 65_536;
@@ -122,7 +123,6 @@ export function relayVoiceCall(
 			end();
 			return;
 		}
-		active();
 		toGateway({ type: "input_audio_buffer.append", audio: event.audio });
 	});
 
@@ -132,6 +132,10 @@ export function relayVoiceCall(
 			return;
 		}
 		active();
+		if (event.type === "input_audio_buffer.speech_started") {
+			// The next event comes when the visitor stops, however long that takes.
+			clearTimeout(idleTimer);
+		}
 		if (!String(event.type).startsWith("session.")) {
 			browser.send(data as string);
 			return;
