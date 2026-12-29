@@ -351,13 +351,17 @@ describe("a running call ends by itself", () => {
 		expect(gateway.closed).toBe(true);
 	});
 
-	it("not while the visitor speaks for longer than 2 minutes", async () => {
+	it("keeps idle paused across late answer events until speech stops", async () => {
 		const { browser, gateway } = await liveCall();
 		gateway.emit("message", { type: "input_audio_buffer.speech_started" });
-		pass(browser, 200);
+		pass(browser, 10);
+		gateway.emit("message", { type: "response.output_audio.delta" });
+		pass(browser, 190);
 		expect(gateway.closed).toBe(false);
 		gateway.emit("message", { type: "input_audio_buffer.speech_stopped" });
-		pass(browser, 120);
+		pass(browser, 119);
+		expect(gateway.closed).toBe(false);
+		pass(browser, 1);
 		expect(gateway.closed).toBe(true);
 	});
 

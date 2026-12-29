@@ -95,6 +95,7 @@ export function relayVoiceCall(
 
 	const maxTimer = setTimeout(end, MAX_CALL_MS);
 	let idleTimer = setTimeout(end, IDLE_MS);
+	let speaking = false;
 	const active = () => {
 		clearTimeout(idleTimer);
 		idleTimer = setTimeout(end, IDLE_MS);
@@ -131,10 +132,15 @@ export function relayVoiceCall(
 		if (ended || !event) {
 			return;
 		}
-		active();
 		if (event.type === "input_audio_buffer.speech_started") {
-			// The next event comes when the visitor stops, however long that takes.
+			speaking = true;
 			clearTimeout(idleTimer);
+		} else if (event.type === "input_audio_buffer.speech_stopped") {
+			speaking = false;
+		}
+		// Late response events must not restart idle while the visitor speaks.
+		if (!speaking) {
+			active();
 		}
 		if (!String(event.type).startsWith("session.")) {
 			browser.send(data as string);
