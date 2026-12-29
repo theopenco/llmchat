@@ -323,25 +323,45 @@ describe("a running call ends by itself", () => {
 		return { browser, gateway };
 	}
 
-	it("after 10 minutes, however busy it is", async () => {
-		const { browser, gateway } = await liveCall();
-		for (let second = 0; second < 599; second++) {
+	/** An open microphone: a frame every second. */
+	function pass(browser: FakeSocket, seconds: number) {
+		for (let i = 0; i < seconds; i++) {
 			browser.emit("message", frame(60_000));
 			vi.advanceTimersByTime(1000);
 		}
+	}
+
+	it("after 10 minutes, also in the middle of a sentence", async () => {
+		const { browser, gateway } = await liveCall();
+		gateway.emit("message", { type: "input_audio_buffer.speech_started" });
+		pass(browser, 599);
 		expect(gateway.closed).toBe(false);
-		vi.advanceTimersByTime(1000);
+		pass(browser, 1);
 		expect(gateway.closed).toBe(true);
 		expect(browser.closed).toBe(true);
 	});
 
-	it("after 2 minutes without a sound from either side", async () => {
-		const { gateway } = await liveCall();
-		vi.advanceTimersByTime(119_000);
+	it("after 2 minutes in which nobody speaks, although the microphone is on", async () => {
+		const { browser, gateway } = await liveCall();
+		pass(browser, 119);
 		gateway.emit("message", { type: "response.output_audio.delta" });
-		vi.advanceTimersByTime(119_000);
+		pass(browser, 119);
 		expect(gateway.closed).toBe(false);
-		vi.advanceTimersByTime(1000);
+		pass(browser, 1);
+		expect(gateway.closed).toBe(true);
+	});
+
+	it("keeps idle paused across late answer events until speech stops", async () => {
+		const { browser, gateway } = await liveCall();
+		gateway.emit("message", { type: "input_audio_buffer.speech_started" });
+		pass(browser, 10);
+		gateway.emit("message", { type: "response.output_audio.delta" });
+		pass(browser, 190);
+		expect(gateway.closed).toBe(false);
+		gateway.emit("message", { type: "input_audio_buffer.speech_stopped" });
+		pass(browser, 119);
+		expect(gateway.closed).toBe(false);
+		pass(browser, 1);
 		expect(gateway.closed).toBe(true);
 	});
 
