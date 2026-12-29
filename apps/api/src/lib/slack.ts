@@ -1,5 +1,3 @@
-import { assertSafeUrl } from "@/lib/safe-url";
-
 import type { Env } from "@/env";
 
 interface SlackEscalationInput {
@@ -7,6 +5,11 @@ interface SlackEscalationInput {
 	conversationId: string;
 	/** Canonical dashboard origin, used to build an inbox link when available. */
 	dashboardUrl?: string;
+}
+
+/** Slack's incoming webhooks all live on this host. */
+export function isSlackWebhookUrl(url: string): boolean {
+	return url.startsWith("https://hooks.slack.com/");
 }
 
 /** Incoming-webhook message text for an escalation notice. */
@@ -42,12 +45,16 @@ export async function sendEscalationSlack(
 		return;
 	}
 	try {
+		// Also checked on save; rows from before that check are not.
+		if (!isSlackWebhookUrl(webhookUrl)) {
+			throw new Error("not a hooks.slack.com URL");
+		}
 		const text = buildEscalationSlackText({
 			projectName: project.name,
 			conversationId,
 			dashboardUrl: env.vars.DASHBOARD_URL,
 		});
-		const res = await fetch(assertSafeUrl(webhookUrl).toString(), {
+		const res = await fetch(webhookUrl, {
 			method: "POST",
 			// A webhook has no reason to redirect; a 3xx counts as a failure.
 			redirect: "manual",

@@ -400,6 +400,13 @@ describe("PATCH /projects/:id — partial update never clobbers siblings", () =>
 		expect(updateSpy).not.toHaveBeenCalled();
 	});
 
+	it("takes a Slack webhook on Slack's own host only", async () => {
+		const bad = await patch({ slackWebhookUrl: "https://example.com/hook" });
+		expect(bad.status).toBe(400);
+		const ok = await patch({ slackWebhookUrl: "https://hooks.slack.com/x" });
+		expect(ok.status).toBe(200);
+	});
+
 	it("400s a blank suggested question (trimmed empties are rejected)", async () => {
 		mockDb({ role: "admin", existingProject: { id: "p1" } });
 		const res = await patch({ suggestedQuestions: ["   "] });

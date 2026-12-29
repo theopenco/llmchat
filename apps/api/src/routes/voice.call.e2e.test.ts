@@ -300,6 +300,67 @@ describe("starting a call", () => {
 		vi.spyOn(console, "error").mockImplementation(() => {});
 		vi.stubGlobal("fetch", async () => new Response("no", { status: 403 }));
 		expect((await openCall(await ticketFor())).status).toBe(502);
+		// It does not count as one of the site's calls.
+		const calls = sqlite.prepare("SELECT id FROM usage_event").all();
+		expect(calls).toHaveLength(0);
+	});
+});
+
+describe("a running call ends by itself", () => {
+	const frame = (chars: number) => ({
+		type: "input_audio_buffer.append",
+		audio: "A".repeat(chars),
+	});
+
+	async function liveCall() {
+		vi.useFakeTimers({
+			now: Date.now(),
+			toFake: ["Date", "setTimeout", "clearTimeout"],
+		});
+		await openCall(await ticketFor());
+		const [browser, gateway] = [browsers[0]!, gateways[0]!];
+		gateway.emit("message", { type: "session.updated" });
+		return { browser, gateway };
+	}
+
+	it("after 10 minutes, however busy it is", async () => {
+		const { browser, gateway } = await liveCall();
+		for (let second = 0; second < 599; second++) {
+			browser.emit("message", frame(60_000));
+			vi.advanceTimersByTime(1000);
+		}
+		expect(gateway.closed).toBe(false);
+		vi.advanceTimersByTime(1000);
+		expect(gateway.closed).toBe(true);
+		expect(browser.closed).toBe(true);
+	});
+
+	it("after 2 minutes without a sound from either side", async () => {
+		const { gateway } = await liveCall();
+		vi.advanceTimersByTime(119_000);
+		gateway.emit("message", { type: "response.output_audio.delta" });
+		vi.advanceTimersByTime(119_000);
+		expect(gateway.closed).toBe(false);
+		vi.advanceTimersByTime(1000);
+		expect(gateway.closed).toBe(true);
+	});
+
+	it("on a frame no widget sends", async () => {
+		const { browser, gateway } = await liveCall();
+		browser.emit("message", frame(70_000));
+		expect(gateway.closed).toBe(true);
+		expect(gateway.sent.join()).not.toContain("AAAA");
+	});
+
+	it("when sound arrives faster than it can be spoken", async () => {
+		const { browser, gateway } = await liveCall();
+		// 10 seconds may arrive at once, after a network hiccup.
+		for (let i = 0; i < 10; i++) {
+			browser.emit("message", frame(64_000));
+		}
+		expect(gateway.closed).toBe(false);
+		browser.emit("message", frame(64_000));
+		expect(gateway.closed).toBe(true);
 	});
 });
 

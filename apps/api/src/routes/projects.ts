@@ -8,6 +8,7 @@ import {
 	projectCount,
 	resolveAccess,
 } from "@/lib/plan";
+import { isSlackWebhookUrl } from "@/lib/slack";
 import {
 	assembleVoiceInstructions,
 	loadVoiceGrounding,
@@ -51,6 +52,10 @@ const suggestedQuestionsInput = z
 	.array(z.string().trim().min(1).max(200))
 	.max(6);
 
+const slackWebhookUrlInput = z.url().refine(isSlackWebhookUrl, {
+	message: "must start with https://hooks.slack.com/",
+});
+
 // CREATE keeps the defaults so a project can be made from just `{ name }` — the
 // unspecified columns get sensible starting values on insert.
 const projectCreateInput = z.object({
@@ -64,7 +69,7 @@ const projectCreateInput = z.object({
 	welcomeMessage: z.string().default("Hi! How can I help you today?"),
 	escalationThreshold: z.number().int().min(1).default(3),
 	notifyEmail: z.email().nullable().optional(),
-	slackWebhookUrl: z.url().nullable().optional(),
+	slackWebhookUrl: slackWebhookUrlInput.nullable().optional(),
 	privacyPolicyUrl: z.url().nullable().optional(),
 	suggestedQuestions: suggestedQuestionsInput.default([]),
 	collectIdentity: z.boolean().default(false),
@@ -90,7 +95,7 @@ const projectUpdateInput = z.object({
 	welcomeMessage: z.string().optional(),
 	escalationThreshold: z.number().int().min(1).optional(),
 	notifyEmail: z.email().nullable().optional(),
-	slackWebhookUrl: z.url().nullable().optional(),
+	slackWebhookUrl: slackWebhookUrlInput.nullable().optional(),
 	privacyPolicyUrl: z.url().nullable().optional(),
 	suggestedQuestions: suggestedQuestionsInput.optional(),
 	collectIdentity: z.boolean().optional(),

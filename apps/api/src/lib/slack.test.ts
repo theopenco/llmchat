@@ -57,13 +57,15 @@ describe("sendEscalationSlack", () => {
 		expect(body.text).toContain("conv_1");
 	});
 
-	it("never posts to an internal address", async () => {
+	it.each([
+		"http://169.254.169.254/",
+		"https://example.com/hook",
+		"http://hooks.slack.com/xyz",
+		"https://hooks.slack.com.example.com/xyz",
+		"https://hooks.slack.com@example.com/xyz",
+	])("never posts to %s", async (slackWebhookUrl) => {
 		vi.spyOn(console, "error").mockImplementation(() => {});
-		await sendEscalationSlack(
-			env,
-			{ name: "Acme", slackWebhookUrl: "http://169.254.169.254/" },
-			"conv_1",
-		);
+		await sendEscalationSlack(env, { name: "Acme", slackWebhookUrl }, "conv_1");
 		expect(fetchMock).not.toHaveBeenCalled();
 	});
 
