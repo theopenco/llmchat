@@ -1,6 +1,8 @@
 // Fetch a URL and extract plain text content for the LLM to use as a source.
 // Strips scripts/styles, decodes basic entities, collapses whitespace, caps length.
 
+import { assertSafeUrl, safeFetch } from "@/lib/safe-url";
+
 const MAX_BYTES = 200_000;
 const MAX_CHARS = 20_000;
 const TIMEOUT_MS = 10_000;
@@ -108,7 +110,6 @@ async function fetchFresh(url: string, signal: AbortSignal) {
 async function fetchBypassingCache(url: string, signal: AbortSignal) {
 	const init: RequestInit = {
 		signal,
-		redirect: "follow",
 		headers: {
 			"user-agent": "llmchat-source-fetcher/1.0",
 			accept: "text/html,application/xhtml+xml,text/plain;q=0.9,*/*;q=0.1",
@@ -117,7 +118,7 @@ async function fetchBypassingCache(url: string, signal: AbortSignal) {
 		},
 	};
 	try {
-		return await fetch(url, { ...init, cache: "no-store" });
+		return await safeFetch(url, { ...init, cache: "no-store" });
 	} catch (e) {
 		if (
 			e instanceof Error &&
@@ -126,7 +127,7 @@ async function fetchBypassingCache(url: string, signal: AbortSignal) {
 			console.warn("[fetch-url] runtime rejected the cache option", {
 				error: e.message,
 			});
-			return fetch(url, init);
+			return safeFetch(url, init);
 		}
 		throw e;
 	}
@@ -139,56 +140,6 @@ function isTextLike(ctype: string): boolean {
 		ctype.includes("json") ||
 		ctype.includes("application/xhtml")
 	);
-}
-
-// Block SSRF: only allow http(s) + reject loopback, link-local, RFC1918, and
-// cloud metadata IPs. Hostname-only check — DNS rebinding is out of scope here.
-function assertSafeUrl(input: string): void {
-	let u: URL;
-	try {
-		u = new URL(input);
-	} catch {
-		throw new Error("invalid URL");
-	}
-	if (u.protocol !== "http:" && u.protocol !== "https:") {
-		throw new Error(`unsupported protocol: ${u.protocol}`);
-	}
-	const host = u.hostname.toLowerCase();
-	if (
-		host === "localhost" ||
-		host === "0.0.0.0" ||
-		host.endsWith(".localhost") ||
-		host.endsWith(".internal")
-	) {
-		throw new Error("blocked host");
-	}
-	// IPv4 literals — block private + loopback + link-local + metadata.
-	const v4 = host.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
-	if (v4) {
-		const [a, b] = v4.slice(1).map(Number) as [number, number, number, number];
-		if (
-			a === 10 ||
-			a === 127 ||
-			(a === 169 && b === 254) ||
-			(a === 172 && b >= 16 && b <= 31) ||
-			(a === 192 && b === 168) ||
-			a === 0
-		) {
-			throw new Error("blocked IP");
-		}
-	}
-	// IPv6 loopback / link-local / unique-local.
-	if (host.startsWith("[")) {
-		const h = host.slice(1, -1);
-		if (
-			h === "::1" ||
-			h.startsWith("fe80:") ||
-			h.startsWith("fc") ||
-			h.startsWith("fd")
-		) {
-			throw new Error("blocked IP");
-		}
-	}
 }
 
 function extractHtml(html: string, url: string): FetchedSource {

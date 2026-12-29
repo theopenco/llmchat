@@ -275,9 +275,6 @@ describe("VoiceCallClient setup-ack hardening", () => {
 			{
 				url: "wss://gw.test/v1/realtime?model=gpt-realtime",
 				clientSecret: "ek_test",
-				model: "gpt-realtime",
-				instructions: "GROUNDED-INSTRUCTIONS",
-				voice: "marin",
 			},
 			{ onStatus: (s) => statuses.push(s) },
 		);
@@ -293,54 +290,19 @@ describe("VoiceCallClient setup-ack hardening", () => {
 		return { client, ws, statuses };
 	}
 
-	it("greets ONLY after session.updated, and mic frames wait for the ack", async () => {
+	it("sends nothing but sound, and only after session.updated", async () => {
 		const { ws, client, statuses } = await startClient();
 		// Status honesty: "Listening…" is a lie while the gate drops frames —
 		// the client stays "connecting" until the ack.
 		expect(statuses).toEqual(["connecting"]);
-		// The configuring update is the first and only frame so far…
-		expect(ws.sentTypes()).toEqual(["session.update"]);
-		const update = JSON.parse(ws.sent[0]) as {
-			session: { instructions?: string };
-		};
-		expect(update.session.instructions).toBe("GROUNDED-INSTRUCTIONS");
 		// …a loud mic frame BEFORE the ack is dropped (no ungrounded turn)…
 		FakeAudioContext.lastProcessor?.onaudioprocess?.(loudFrame());
-		expect(ws.sentTypes()).toEqual(["session.update"]);
-		// …and no greeting has been requested yet. The ack triggers the
-		// transcription-enable follow-up update, then the greeting.
+		expect(ws.sentTypes()).toEqual([]);
+		// …and after it, sound is all the widget ever sends.
 		ws.emit("message", { data: JSON.stringify({ type: "session.updated" }) });
-		expect(ws.sentTypes()).toEqual([
-			"session.update",
-			"session.update",
-			"response.create",
-		]);
-		// The follow-up update only touches audio input (transcription) — it
-		// must never resend the instructions (nor risk them: see
-		// enableTranscription for why it's a separate update at all).
-		const followUp = JSON.parse(ws.sent[1]) as {
-			session: {
-				instructions?: string;
-				audio?: { input?: { transcription?: { model?: string } } };
-			};
-		};
-		expect(followUp.session.instructions).toBeUndefined();
-		expect(followUp.session.audio?.input?.transcription?.model).toBeTruthy();
 		expect(statuses).toContain("listening");
-		// After the ack, mic frames flow.
 		FakeAudioContext.lastProcessor?.onaudioprocess?.(loudFrame());
-		expect(ws.sentTypes()).toEqual([
-			"session.update",
-			"session.update",
-			"response.create",
-			"input_audio_buffer.append",
-		]);
-		// A second session.updated (the transcription enable's own ack) must
-		// not re-greet.
-		ws.emit("message", { data: JSON.stringify({ type: "session.updated" }) });
-		expect(ws.sentTypes().filter((t) => t === "response.create")).toHaveLength(
-			1,
-		);
+		expect(ws.sentTypes()).toEqual(["input_audio_buffer.append"]);
 		client.stop();
 	});
 
@@ -358,7 +320,7 @@ describe("VoiceCallClient setup-ack hardening", () => {
 		expect(ws.closed).toBe(true);
 		// The killed path: warn-and-continue used to leave this call live and
 		// ungrounded. No greeting, no audio — ever.
-		expect(ws.sentTypes()).toEqual(["session.update"]);
+		expect(ws.sentTypes()).toEqual([]);
 		expect(statuses).not.toContain("ended"); // terminal state is unavailable
 	});
 
@@ -368,7 +330,7 @@ describe("VoiceCallClient setup-ack hardening", () => {
 		vi.advanceTimersByTime(SETUP_ACK_TIMEOUT_MS + 1);
 		expect(statuses[statuses.length - 1]).toBe("unavailable");
 		expect(ws.closed).toBe(true);
-		expect(ws.sentTypes()).toEqual(["session.update"]);
+		expect(ws.sentTypes()).toEqual([]);
 	});
 
 	it("post-ack errors stay non-fatal — the session is already grounded", async () => {
@@ -380,23 +342,6 @@ describe("VoiceCallClient setup-ack hardening", () => {
 		expect(ws.closed).toBe(false);
 		expect(statuses).not.toContain("unavailable");
 		client.stop();
-	});
-
-	it("refuses to start a call with empty instructions — unavailable, no mic, no socket", async () => {
-		const statuses: VoiceCallStatus[] = [];
-		const client = new VoiceCallClient(
-			{
-				url: "wss://gw.test/v1/realtime",
-				clientSecret: "ek_test",
-				model: "gpt-realtime",
-				instructions: "",
-				voice: "marin",
-			},
-			{ onStatus: (s) => statuses.push(s) },
-		);
-		await client.start();
-		expect(statuses).toEqual(["unavailable"]);
-		expect(FakeWebSocket.instances).toHaveLength(0);
 	});
 
 	it("stop() during the mic-permission prompt never leaves a hot mic or a socket", async () => {
@@ -414,9 +359,6 @@ describe("VoiceCallClient setup-ack hardening", () => {
 			{
 				url: "wss://gw.test/v1/realtime",
 				clientSecret: "ek_test",
-				model: "gpt-realtime",
-				instructions: "GROUNDED",
-				voice: "marin",
 			},
 			{ onStatus: () => {} },
 		);
@@ -435,9 +377,6 @@ describe("VoiceCallClient setup-ack hardening", () => {
 			{
 				url: "wss://gw.test/v1/realtime?model=gpt-realtime",
 				clientSecret: "ek_test",
-				model: "gpt-realtime",
-				instructions: "GROUNDED-INSTRUCTIONS",
-				voice: "marin",
 			},
 			{
 				onStatus: (s) => statuses.push(s),
@@ -516,9 +455,6 @@ describe("VoiceCallClient setup-ack hardening", () => {
 			{
 				url: "wss://gw.test/v1/realtime",
 				clientSecret: "ek_test",
-				model: "gpt-realtime",
-				instructions: "GROUNDED",
-				voice: "marin",
 			},
 			{
 				onStatus: () => {},
@@ -543,9 +479,6 @@ describe("VoiceCallClient setup-ack hardening", () => {
 			{
 				url: "wss://gw.test/v1/realtime",
 				clientSecret: "ek_test",
-				model: "gpt-realtime",
-				instructions: "GROUNDED",
-				voice: "marin",
 			},
 			{
 				onStatus: () => {},

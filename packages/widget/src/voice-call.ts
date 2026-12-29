@@ -1,12 +1,11 @@
 /**
  * Live AI voice call over LLM Gateway's realtime API (Scale-only premium).
  *
- * The widget never holds a long-lived key: it asks the api to mint an
- * EPHEMERAL client secret (`POST /v1/voice/session` — plan-gated server-side)
- * and opens its own WebSocket straight to the gateway with the
- * `openai-insecure-api-key.<secret>` subprotocol, the documented browser
- * transport (WebSocket only — no WebRTC yet). Audio rides the socket as
- * base64 PCM16 inside JSON events, both directions.
+ * The widget asks the api for a one-time ticket (`POST /v1/voice/session`,
+ * plan-gated and rate-limited there) and opens a WebSocket to the api with it.
+ * The api relays the call to the gateway and sets the whole session itself:
+ * from here only microphone audio goes up. Audio is base64 PCM16 inside JSON
+ * events, both directions.
  */
 
 /** The realtime API's native PCM rate. Mic input is resampled to this before
@@ -42,13 +41,8 @@ export function frameRms(samples: Float32Array): number {
 
 export interface VoiceSessionInfo {
 	url: string;
+	/** Opens this one call, within a minute. */
 	clientSecret: string;
-	model: string;
-	/** Server-assembled agent instructions, applied via session.update on
-	 * connect — the gateway's mint endpoint doesn't accept them. */
-	instructions: string;
-	/** Output voice name, same session.update path. */
-	voice: string;
 }
 
 /** The api refused (or failed) to mint a session — carries the HTTP status so
@@ -78,21 +72,11 @@ export async function requestVoiceSession(
 	const data = (await res.json()) as {
 		url?: unknown;
 		clientSecret?: unknown;
-		model?: unknown;
-		instructions?: unknown;
-		voice?: unknown;
 	};
 	if (typeof data.url !== "string" || typeof data.clientSecret !== "string") {
 		throw new Error("voice session response malformed");
 	}
-	return {
-		url: data.url,
-		clientSecret: data.clientSecret,
-		model: typeof data.model === "string" ? data.model : "",
-		instructions:
-			typeof data.instructions === "string" ? data.instructions : "",
-		voice: typeof data.voice === "string" ? data.voice : "",
-	};
+	return { url: data.url, clientSecret: data.clientSecret };
 }
 
 /** Float32 [-1,1] samples → base64 of little-endian PCM16 — the realtime
@@ -156,15 +140,11 @@ export function resampleLinear(
 	return out;
 }
 
-// How long the client waits for the session.updated ack of its configuring
-// session.update before declaring the call unusable. Generous against slow
+// How long the client waits for the api's session.updated before declaring the
+// call unusable. Generous against slow
 // networks; the alternative to giving up is a live call with NO operator
 // instructions, which is never acceptable.
 export const SETUP_ACK_TIMEOUT_MS = 5_000;
-
-// Input (visitor speech) transcription model, enabled via a second
-// session.update AFTER the configuring one is acked — see enableTranscription.
-const TRANSCRIPTION_MODEL = "whisper-1";
 
 // ── Call transcript ─────────────────────────────────────────────────────────
 
@@ -322,7 +302,6 @@ export class VoiceCallClient {
 	 * then no greeting is requested and no mic audio is appended — the model
 	 * must never take a turn before it is grounded. */
 	private configured = false;
-	private greeted = false;
 	private stopped = false;
 	private micMuted = false;
 	/** Everything said on the call, assembled from transcript events. */
@@ -335,14 +314,6 @@ export class VoiceCallClient {
 	) {}
 
 	async start(): Promise<void> {
-		// A call with no instructions IS an ungrounded call — refuse before any
-		// mic prompt or socket exists (the mint always assembles at least the
-		// base scaffold, so an empty string means a malformed response).
-		if (!this.session.instructions) {
-			this.stopped = true;
-			this.handlers.onStatus("unavailable");
-			return;
-		}
 		this.handlers.onStatus("connecting");
 		// Mic first: a permission denial should fail the call before any socket
 		// or gateway spend exists.
@@ -379,45 +350,11 @@ export class VoiceCallClient {
 					resolve();
 					return;
 				}
-				// The model is locked at mint time; everything else is configured
-				// here per the gateway's docs — the server-assembled instructions
-				// and voice (its mint endpoint accepts neither), the audio wire
-				// format, and server-VAD turn-taking.
-				ws.send(
-					JSON.stringify({
-						type: "session.update",
-						session: {
-							type: "realtime",
-							...(this.session.instructions
-								? { instructions: this.session.instructions }
-								: {}),
-							audio: {
-								input: {
-									format: {
-										type: "audio/pcm",
-										rate: REALTIME_SAMPLE_RATE,
-									},
-									turn_detection: { type: "server_vad" },
-								},
-								output: {
-									format: {
-										type: "audio/pcm",
-										rate: REALTIME_SAMPLE_RATE,
-									},
-									...(this.session.voice ? { voice: this.session.voice } : {}),
-								},
-							},
-						},
-					}),
-				);
-				// NOTHING else happens until the session.updated ack confirms the
-				// instructions above were applied (handleEvent): the greeting is
-				// requested there, and the capture callback drops frames until then.
-				// If the ack never comes — the upstream REJECTS oversized/invalid
-				// instructions with an error event and no ack — the call is torn
-				// down as "unavailable" instead of running ungrounded. There is
-				// deliberately no greet-anyway fallback: it produced live calls
-				// that knew nothing about the business.
+				// The api configures the session. Nothing happens here until its
+				// session.updated says the operator's instructions were applied:
+				// the capture callback drops frames until then. If that never
+				// comes, the call is torn down as "unavailable" instead of running
+				// without them.
 				this.setupTimeout = setTimeout(
 					() => this.failSetup(),
 					SETUP_ACK_TIMEOUT_MS,
@@ -568,38 +505,6 @@ export class VoiceCallClient {
 		this.processor.connect(this.ctx.destination);
 	}
 
-	/**
-	 * Enable visitor-speech transcription with a SECOND session.update, only
-	 * after the configuring one is acked — deliberately never folded into the
-	 * first: if the gateway rejected an unsupported transcription model there,
-	 * no ack would ever come and the whole call would die "unavailable" for the
-	 * sake of a transcript. As a follow-up update a rejection is a non-fatal
-	 * post-ack error event: the call goes on, and the agent side of the
-	 * transcript (output transcripts, always emitted) is still captured.
-	 * Format + VAD are re-asserted verbatim so partial-update semantics can't
-	 * regress them.
-	 */
-	private enableTranscription() {
-		if (this.ws?.readyState !== WebSocket.OPEN) {
-			return;
-		}
-		this.ws.send(
-			JSON.stringify({
-				type: "session.update",
-				session: {
-					type: "realtime",
-					audio: {
-						input: {
-							format: { type: "audio/pcm", rate: REALTIME_SAMPLE_RATE },
-							turn_detection: { type: "server_vad" },
-							transcription: { model: TRANSCRIPTION_MODEL },
-						},
-					},
-				},
-			}),
-		);
-	}
-
 	private handleEvent(e: MessageEvent) {
 		if (typeof e.data !== "string") {
 			return; // binary frames are rejected by the gateway anyway
@@ -619,8 +524,6 @@ export class VoiceCallClient {
 		}
 		switch (event.type) {
 			case "session.updated": {
-				// The transcription-enable update below is ALSO acked with
-				// session.updated — only the first ack configures the call.
 				if (this.configured) {
 					break;
 				}
@@ -633,8 +536,6 @@ export class VoiceCallClient {
 					this.setupTimeout = null;
 				}
 				this.handlers.onStatus("listening");
-				this.enableTranscription();
-				this.greet();
 				break;
 			}
 			// ── Transcript assembly (see TranscriptRecorder) ────────────────
@@ -712,19 +613,6 @@ export class VoiceCallClient {
 			}
 			default:
 				break;
-		}
-	}
-
-	/** Request the agent's opening greeting exactly once — ONLY on the
-	 * session.updated ack. There is no unacked path here by design: a greeting
-	 * before the instructions apply is an ungrounded turn. */
-	private greet() {
-		if (this.greeted || this.stopped) {
-			return;
-		}
-		this.greeted = true;
-		if (this.ws?.readyState === WebSocket.OPEN) {
-			this.ws.send(JSON.stringify({ type: "response.create" }));
 		}
 	}
 

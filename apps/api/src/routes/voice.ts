@@ -1,5 +1,5 @@
 import { zValidator } from "@hono/zod-validator";
-import { Hono } from "hono";
+import { Hono, type Context } from "hono";
 import { z } from "zod";
 
 import { findOrCreateConversation } from "@/lib/conversations";
@@ -15,8 +15,14 @@ import {
 	loadVoiceGrounding,
 	VOICE_TOKEN_CEILING,
 } from "@/lib/voice-instructions";
+import {
+	connectRealtime,
+	REALTIME_MODEL,
+	relayVoiceCall,
+	type ServerSocket,
+} from "@/lib/voice-relay";
 
-import { usageEvent } from "@llmchat/db";
+import { sql } from "@llmchat/db";
 import { ANALYTICS_EVENTS } from "@llmchat/shared";
 
 import type { AppContext } from "@/env";
@@ -24,85 +30,63 @@ import type { AppContext } from "@/env";
 /**
  * Live AI voice calls (Scale-only premium) over LLM Gateway's realtime models.
  *
- * The api never touches audio. It only MINTS an ephemeral client secret
- * (server-to-server, using the long-lived operator key) and hands it to the
- * widget, which opens its own WebSocket straight to the gateway
- * (wss://…/v1/realtime). Per the gateway docs a long-lived API key must never
- * ship to a browser — the ephemeral secret is the browser-safe credential, and
- * the gateway's own per-session caps (duration + spend) bound a runaway call.
- *
- * The gateway's mint endpoint accepts ONLY `{ type, model }` (probed: any
- * other key — instructions, voice, audio — is a 400); per its docs, session
- * configuration happens over the WebSocket via `session.update`. So the MODEL
- * is locked at mint (a session.update changing it is rejected with
- * `model_locked` — a visitor can't trade up to a pricier model), while the
- * assembled instructions + voice are returned to the widget to apply on
- * connect. That hands the prompt text to the client — acceptable: the visitor
- * holds the socket and could session.update their own instructions regardless,
- * and spend stays bounded by the gateway's per-session caps + the budgets here.
+ * POST /voice/session checks plan and limits and answers with a ticket that
+ * opens one call within a minute. GET /voice/call takes the ticket and relays
+ * the call (lib/voice-relay.ts). The browser never gets a gateway credential:
+ * with one, it would set the session's instructions, tools and image URLs
+ * itself, on the operator's key.
  */
 
-// The realtime model every voice session runs. Deliberately NOT the project's
-// configured chat model: realtime is a separate model family (and not a
-// web-search model), so it bypasses resolveServableModel on purpose — the
-// entitlement gate below is what prices it, not model access.
-const REALTIME_MODEL = "gpt-realtime";
+const TICKET_SECONDS = 60;
 
-// Default output voice (gateway/OpenAI catalog).
-const REALTIME_VOICE = "marin";
+// A call costs realtime-audio money on the shared operator key (the gateway
+// stops one at 10 dollars or an hour), so the limits are far tighter than
+// chat's and fail closed. A visitor redials once or twice at most. The visitor
+// id is chosen by the browser and the address can be rotated, so what really
+// bounds the spend are the site and workspace limits below.
+const VISITOR_LIMITS = [
+	{ name: "minute", max: 2, seconds: 60 },
+	{ name: "hour", max: 4, seconds: 60 * 60 },
+];
+const SITE_HOURLY_MAX = 10;
+const SITE_DAILY_MAX = 20;
+const WORKSPACE_DAILY_MAX = 100;
 
-// Voice sessions cost realtime-audio money on the shared operator key (the
-// gateway's default per-session spend cap alone is $10), so the budgets are far
-// tighter than chat's 20/hr — and FAIL CLOSED, like the integration-action
-// guards: during a STATE outage, unbounded call minting is the worse risk.
-const CALL_RATE_MAX = 4;
-const CALL_RATE_WINDOW = 60 * 60;
-const CALL_DAILY_MAX = 20;
-const CALL_DAILY_WINDOW = 24 * 60 * 60;
+const VOICE_BUSY = { error: "voice_busy" };
 
-// Workspace-wide daily aggregate on top of the per-project caps: voice is
-// Scale-only (maxProjects 20), so per-project buckets alone leave 20 × 20 =
-// 400 mints/day of workspace blast radius (~$4k at the gateway's $10
-// per-session spend cap). One shared fail-closed bucket bounds a workspace's
-// fleet at ~$1k/day worst case while still letting five projects run at
-// their full per-project cap simultaneously.
-const VOICE_WORKSPACE_DAILY_MAX = 100;
+const ticketKey = (ticket: string) => `voice-ticket:${ticket}`;
 
-// --- Named-project budget relief (supersedes 661cd84's workspace-scoped
-// exemption) ------------------------------------------------------------------
-//
-// Dogfooding needs more headroom than 4/hr + 20/day, but relief must NEVER key
-// off the workspace's internal status: internal project keys are deliberately
-// published (the marketing site self-dogfoods its embed key in public page
-// source), so any workspace-scoped raise converts dogfood relief into
-// anonymous public minting on the operator key — thousands of dollars/day at
-// the gateway's per-session caps. Relief is therefore granted only to project
-// ids explicitly listed in VOICE_RAISED_LIMIT_PROJECTS (Ploy-set; unset or
-// empty ⇒ zero exemptions anywhere), and listed projects keep ENFORCED,
-// fail-closed buckets — the constants change, the structure doesn't.
-const VOICE_RAISED_HOURLY = 60;
-const VOICE_RAISED_DAILY = 500;
+const ticketSchema = z.object({
+	projectId: z.string(),
+	clientId: z.string(),
+	expiresAt: z.number(),
+});
 
-/** Resolve the two voice-bucket ceilings for a project: raised for ids listed
- * in VOICE_RAISED_LIMIT_PROJECTS (comma-separated, whitespace-tolerant,
- * exact-id match only), standard for everyone else — including internal
- * workspaces and the published dogfood keys. Pure. */
-export function resolveVoiceBudgets(
-	projectId: string,
-	raisedList: string | undefined,
-): { raised: boolean; hourlyMax: number; dailyMax: number } {
-	const listed = (raisedList ?? "")
-		.split(",")
-		.map((s) => s.trim())
-		.filter(Boolean)
-		.includes(projectId);
-	return listed
-		? {
-				raised: true,
-				hourlyMax: VOICE_RAISED_HOURLY,
-				dailyMax: VOICE_RAISED_DAILY,
-			}
-		: { raised: false, hourlyMax: CALL_RATE_MAX, dailyMax: CALL_DAILY_MAX };
+/** SQL condition: this site and its workspace have calls left. Started calls
+ * are the kind='voice' usage rows. */
+function hasCallsLeft(project: { id: string; workspaceId: string }) {
+	const calls = (seconds: number) =>
+		sql`SELECT count(*) FROM usage_event WHERE workspace_id = ${project.workspaceId} AND kind = 'voice' AND created_at > unixepoch() - ${seconds}`;
+	return sql`(${calls(3600)} AND project_id = ${project.id}) < ${SITE_HOURLY_MAX}
+		AND (${calls(86400)} AND project_id = ${project.id}) < ${SITE_DAILY_MAX}
+		AND (${calls(86400)}) < ${WORKSPACE_DAILY_MAX}`;
+}
+
+/** Record the call, or refuse it. One statement, so neither a ticket used twice
+ * (its id is the row's primary key) nor a burst of calls gets past the limits. */
+async function claimCall(
+	env: AppContext["Bindings"],
+	ticket: string,
+	project: { id: string; workspaceId: string },
+	conversationId: string,
+): Promise<boolean> {
+	const rows = await db(env).all(
+		sql`INSERT INTO usage_event (id, workspace_id, project_id, conversation_id, message_id, model, kind)
+			SELECT ${ticket}, ${project.workspaceId}, ${project.id}, ${conversationId}, '', ${REALTIME_MODEL}, 'voice'
+			WHERE ${hasCallsLeft(project)}
+			ON CONFLICT DO NOTHING RETURNING id`,
+	);
+	return rows.length > 0;
 }
 
 // Voice instruction assembly lives in lib/voice-instructions.ts — ONE
@@ -124,10 +108,9 @@ const sessionBody = z.object({
 
 // --- Call transcript ----------------------------------------------------------
 //
-// The api never hears the audio (widget ↔ gateway direct), so the CLIENT is the
-// only party that can report what was said: the widget assembles the transcript
-// from the realtime API's transcript events and posts it here when the call
-// ends. That makes the content client-reported by construction — the same trust
+// The relay passes the call on without keeping it, so the CLIENT reports what
+// was said: the widget assembles the transcript from the realtime API's
+// transcript events and posts it here when the call ends. That makes the content client-reported by construction — the same trust
 // level as every chat message and the /v1/escalate messages array — so it is
 // persisted as a clearly-labeled `system` transcript row, never as authored
 // visitor/agent messages.
@@ -207,193 +190,45 @@ export const voice = new Hono<AppContext>()
 			return c.json({ error: "voice_not_available" }, 402);
 		}
 
-		// Tight, fail-closed budgets (standard, or raised for explicitly listed
-		// project ids — never for a workspace class; see resolveVoiceBudgets):
-		// per-(project,IP) hourly AND a per-project daily aggregate against IP
-		// rotation.
-		const budgets = resolveVoiceBudgets(
-			project.id,
-			c.env.vars.VOICE_RAISED_LIMIT_PROJECTS,
-		);
-		const perIp = await rateLimit(
-			c.env,
-			`voice:${project.id}:${ip}`,
-			budgets.hourlyMax,
-			CALL_RATE_WINDOW,
-			{ failClosed: true },
-		);
-		if (!perIp.ok) {
-			return c.json({ error: "rate limit exceeded" }, 429);
-		}
-		const perProjectDaily = await rateLimit(
-			c.env,
-			`voice-daily:${project.id}`,
-			budgets.dailyMax,
-			CALL_DAILY_WINDOW,
-			{ failClosed: true },
-		);
-		if (!perProjectDaily.ok) {
-			return c.json({ error: "rate limit exceeded" }, 429);
-		}
-		// Fleet bound: one shared per-WORKSPACE daily bucket across all its
-		// projects (see VOICE_WORKSPACE_DAILY_MAX). Raised (listed) projects
-		// skip it: their relief is vetted per id and carries its own enforced
-		// 500/day — routing it through this bucket would either nullify the
-		// relief or let one dogfood project starve its workspace siblings.
-		if (!budgets.raised) {
-			const perWorkspaceDaily = await rateLimit(
-				c.env,
-				`voice-ws-daily:${project.workspaceId}`,
-				VOICE_WORKSPACE_DAILY_MAX,
-				CALL_DAILY_WINDOW,
-				{ failClosed: true },
-			);
-			if (!perWorkspaceDaily.ok) {
-				return c.json({ error: "rate limit exceeded" }, 429);
-			}
-		}
-
-		// Assemble the session instructions exactly like a chat turn: active
-		// prompt variant, knowledge base, active sources, and the STORED
-		// conversation identity (never the request body). The conversation is
-		// optional — a visitor may start a call before ever typing. Grounding
-		// resolution + assembly are shared with the dashboard's budget hint
-		// (lib/voice-instructions.ts) so the hint can never disagree with what
-		// a call actually gets.
-		const grounding = await loadVoiceGrounding(db(c.env), project);
-		const conv = await db(c.env).query.conversation.findFirst({
-			where: (ct, { and: a, eq: e }) =>
-				a(e(ct.projectId, project.id), e(ct.clientId, clientId)),
-		});
-		const bounded = assembleVoiceInstructions(
-			grounding.promptContent,
-			project.knowledgeText,
-			grounding.sources,
-			conv ? { name: conv.name, email: conv.email } : undefined,
-		);
-		if (bounded.truncated) {
-			// Content-free counter: sizes only, never prompt text. Firing at all
-			// means a project's prompt+KB outgrew even the voice budgets (token-
-			// dense scripts can) — worth noticing, not worth failing the call.
-			console.warn(
-				`voice: instructions over token ceiling at mint (est ${bounded.fullEstimatedTokens} > ${VOICE_TOKEN_CEILING}); truncated to est ${bounded.estimatedTokens}`,
-			);
-		}
-		const instructions = bounded.instructions;
-
-		// Mint the ephemeral client secret server-to-server. The base URL
-		// already carries /v1 (see .env.example), same as the chat provider.
-		const base = (
-			c.env.vars.LLMGATEWAY_BASE_URL || DEFAULT_GATEWAY_BASE
-		).replace(/\/$/, "");
-		let minted: {
-			value?: unknown;
-			expires_at?: unknown;
-			client_secret?: { value?: unknown; expires_at?: unknown };
-		};
-		try {
-			const res = await fetch(`${base}/realtime/client_secrets`, {
-				method: "POST",
-				headers: {
-					authorization: `Bearer ${c.env.vars.LLMGATEWAY_API_KEY}`,
-					"content-type": "application/json",
-				},
-				// Minimal by the gateway's schema — model only; instructions and
-				// voice ride the response below for the widget's session.update.
-				body: JSON.stringify({
-					session: { type: "realtime", model: REALTIME_MODEL },
-				}),
-			});
-			if (!res.ok) {
-				console.error(
-					`voice: client_secrets mint failed (${res.status})`,
-					await res.text().catch(() => ""),
+		for (const { name, max, seconds } of VISITOR_LIMITS) {
+			for (const who of [`ip:${ip}`, `visitor:${clientId}`]) {
+				const { ok } = await rateLimit(
+					c.env,
+					`voice:${project.id}:${name}:${who}`,
+					max,
+					seconds,
+					{ failClosed: true },
 				);
-				return c.json({ error: "voice unavailable" }, 502);
-			}
-			minted = (await res.json()) as typeof minted;
-		} catch (err) {
-			console.error("voice: client_secrets mint failed", err);
-			return c.json({ error: "voice unavailable" }, 502);
-		}
-
-		// Both response shapes seen in the wild: flat { value, expires_at } and
-		// nested { client_secret: { value, expires_at } }.
-		const secret =
-			typeof minted.value === "string"
-				? minted.value
-				: typeof minted.client_secret?.value === "string"
-					? minted.client_secret.value
-					: null;
-		const expiresAt =
-			typeof minted.expires_at === "number"
-				? minted.expires_at
-				: typeof minted.client_secret?.expires_at === "number"
-					? minted.client_secret.expires_at
-					: null;
-		if (!secret) {
-			console.error("voice: mint response had no client secret");
-			return c.json({ error: "voice unavailable" }, 502);
-		}
-
-		// The widget connects here directly (WebSocket transport only, per the
-		// gateway docs) — https→wss on the same host and /v1 path.
-		const wsUrl = `${base.replace(/^http/, "ws")}/realtime?model=${encodeURIComponent(REALTIME_MODEL)}`;
-
-		c.executionCtx.waitUntil(
-			(async () => {
-				try {
-					// One usage row per minted session — kind 'voice' keeps it out of
-					// the text-response quota (monthlyResponseCount filters kind='chat')
-					// while the dashboard still sees the activity. Token counts stay 0:
-					// the audio never transits the api, so the gateway is the system of
-					// record for realtime spend.
-					await db(c.env)
-						.insert(usageEvent)
-						.values({
-							workspaceId: project.workspaceId,
-							projectId: project.id,
-							conversationId: conv?.id ?? "",
-							messageId: "",
-							model: REALTIME_MODEL,
-							kind: "voice",
-							promptTokens: 0,
-							completionTokens: 0,
-							costUsd: 0,
-						});
-					// Inbox breadcrumb so the operator knows a call happened — only
-					// when there is a conversation to attach it to.
-					if (conv) {
-						await insertMessage(c.env, {
-							conversationId: conv.id,
-							role: "system",
-							content: "Visitor started a voice call with the support agent",
-						});
-					}
-					await captureEvent(c.env, {
-						event: ANALYTICS_EVENTS.voiceCallStarted,
-						distinctId: clientId,
-						properties: {
-							project_id: project.id,
-							workspace_id: project.workspaceId,
-							model: REALTIME_MODEL,
-						},
-					});
-				} catch (err) {
-					console.error("voice: session bookkeeping failed", err);
+				if (!ok) {
+					return c.json(VOICE_BUSY, 429);
 				}
-			})(),
+			}
+		}
+		// Answered here so the widget can say why. The call itself checks again.
+		const room = await db(c.env).all(
+			sql`SELECT 1 WHERE ${hasCallsLeft(project)}`,
+		);
+		if (room.length === 0) {
+			return c.json(VOICE_BUSY, 429);
+		}
+
+		const ticket = crypto.randomUUID();
+		const expiresAt = Math.floor(Date.now() / 1000) + TICKET_SECONDS;
+		await c.env.STATE.set(
+			ticketKey(ticket),
+			JSON.stringify({ projectId: project.id, clientId, expiresAt }),
 		);
 
+		const url = new URL("/v1/voice/call", c.req.url);
+		// Behind Ploy's proxy the request arrives as http.
+		url.protocol = isLocalHost(url.hostname) ? "ws:" : "wss:";
 		return c.json({
-			url: wsUrl,
-			clientSecret: secret,
+			url: url.toString(),
+			clientSecret: ticket,
 			expiresAt,
-			model: REALTIME_MODEL,
-			// Applied by the widget in its post-connect session.update — the
-			// gateway's mint endpoint doesn't accept either (see module comment).
-			instructions,
-			voice: REALTIME_VOICE,
+			// Widgets cached from before the relay refuse to call without
+			// instructions. What they send as instructions is ignored.
+			instructions: "Set by the server.",
 		});
 	})
 	.post("/voice/transcript", zValidator("json", transcriptBody), async (c) => {
@@ -414,26 +249,21 @@ export const voice = new Hono<AppContext>()
 			return c.json({ error: "invalid project key" }, 404);
 		}
 
-		// Same entitlement gate as the mint: a workspace without voice can't have
+		// Same entitlement gate as the call: a workspace without voice can't have
 		// had a call, so a transcript for one is a forged request.
 		const { entitlements } = await resolveAccess(c.env, project.workspaceId);
 		if (!entitlements.voiceCalls) {
 			return c.json({ error: "voice_not_available" }, 402);
 		}
 
-		// One transcript per call ⇒ the mint's hourly ceiling fits here too
-		// (raised projects included). Fail-OPEN, unlike the mint: this is a
-		// bounded DB write, not gateway spend, and a STATE outage should not
-		// silently discard call records.
-		const budgets = resolveVoiceBudgets(
-			project.id,
-			c.env.vars.VOICE_RAISED_LIMIT_PROJECTS,
-		);
+		// One transcript per call, so the calls' hourly limit fits here too.
+		// Fail-OPEN, unlike the call: this is a bounded DB write, not gateway
+		// spend, and a STATE outage should not silently discard call records.
 		const rl = await rateLimit(
 			c.env,
 			`voice-transcript:${project.id}:${ip}`,
-			budgets.hourlyMax,
-			CALL_RATE_WINDOW,
+			4,
+			60 * 60,
 		);
 		if (!rl.ok) {
 			return c.json({ error: "rate limit exceeded" }, 429);
@@ -449,7 +279,7 @@ export const voice = new Hono<AppContext>()
 		// and pagehide keepalive) can race, and a duplicate system row would read
 		// as two calls in the inbox. reserveOnce FAILS CLOSED on a STATE outage —
 		// there, dropping a transcript beats risking duplicates, and the call
-		// itself is still on record via the mint breadcrumb.
+		// itself is still on record via its start note.
 		const fresh = await reserveOnce(
 			c.env,
 			`voice-transcript:${project.id}:${clientId}:${callId}`,
@@ -489,3 +319,117 @@ export const voice = new Hono<AppContext>()
 
 		return c.json({ ok: true, stored: true });
 	});
+
+const isLocalHost = (host: string) =>
+	host === "localhost" || host === "127.0.0.1";
+
+/**
+ * GET /v1/voice/call: the WebSocket of one call. Mounted in index.ts ahead of
+ * the CORS middleware, which would rebuild the 101 response. The ticket comes
+ * as a subprotocol because a browser can't set headers on a WebSocket.
+ */
+export async function voiceCall(c: Context<AppContext>): Promise<Response> {
+	if (c.req.header("upgrade")?.toLowerCase() !== "websocket") {
+		return c.json({ error: "websocket required" }, 426);
+	}
+	const gate = await publicLookupRateLimit(c.env, clientIp(c));
+	if (!gate.ok) {
+		return c.json({ error: "rate limit exceeded" }, 429);
+	}
+
+	const ticket = c.req
+		.header("sec-websocket-protocol")
+		?.match(/openai-insecure-api-key\.([0-9a-f-]{36})(?:,|\s|$)/)?.[1];
+	const stored = ticket ? await c.env.STATE.get(ticketKey(ticket)) : null;
+	const parsed = ticketSchema.safeParse(stored ? JSON.parse(stored) : null);
+	if (!ticket || !parsed.success || parsed.data.expiresAt < Date.now() / 1000) {
+		return c.json({ error: "invalid or expired ticket" }, 401);
+	}
+	const { projectId, clientId } = parsed.data;
+
+	const project = await db(c.env).query.project.findFirst({
+		where: (pt, { eq: e }) => e(pt.id, projectId),
+	});
+	if (!project) {
+		return c.json({ error: "invalid or expired ticket" }, 401);
+	}
+
+	// The instructions are assembled like a chat turn: active prompt variant,
+	// knowledge base, active sources, and the STORED conversation identity. The
+	// conversation is optional: a visitor may call before ever typing. Shared
+	// with the dashboard's budget hint (lib/voice-instructions.ts).
+	const grounding = await loadVoiceGrounding(db(c.env), project);
+	const conv = await db(c.env).query.conversation.findFirst({
+		where: (ct, { and: a, eq: e }) =>
+			a(e(ct.projectId, project.id), e(ct.clientId, clientId)),
+	});
+	const bounded = assembleVoiceInstructions(
+		grounding.promptContent,
+		project.knowledgeText,
+		grounding.sources,
+		conv ? { name: conv.name, email: conv.email } : undefined,
+	);
+	if (bounded.truncated) {
+		// Sizes only, never prompt text.
+		console.warn(
+			`voice: instructions over token ceiling (est ${bounded.fullEstimatedTokens} > ${VOICE_TOKEN_CEILING}); truncated to est ${bounded.estimatedTokens}`,
+		);
+	}
+
+	if (!(await claimCall(c.env, ticket, project, conv?.id ?? ""))) {
+		return c.json(VOICE_BUSY, 429);
+	}
+
+	const base = (c.env.vars.LLMGATEWAY_BASE_URL || DEFAULT_GATEWAY_BASE).replace(
+		/\/$/,
+		"",
+	);
+	let gateway: ServerSocket | null = null;
+	try {
+		gateway = await connectRealtime(base, c.env.vars.LLMGATEWAY_API_KEY);
+	} catch (err) {
+		console.error("voice: realtime connect failed", err);
+	}
+	if (!gateway) {
+		return c.json({ error: "voice unavailable" }, 502);
+	}
+
+	const pair = new WebSocketPair();
+	relayVoiceCall(pair[1], gateway, bounded.instructions);
+
+	c.executionCtx.waitUntil(
+		(async () => {
+			try {
+				// Inbox breadcrumb so the operator knows a call happened, only when
+				// there is a conversation to attach it to.
+				if (conv) {
+					await insertMessage(c.env, {
+						conversationId: conv.id,
+						role: "system",
+						content: "Visitor started a voice call with the support agent",
+					});
+				}
+				await captureEvent(c.env, {
+					event: ANALYTICS_EVENTS.voiceCallStarted,
+					distinctId: clientId,
+					properties: {
+						project_id: project.id,
+						workspace_id: project.workspaceId,
+						model: REALTIME_MODEL,
+					},
+				});
+			} catch (err) {
+				console.error("voice: call bookkeeping failed", err);
+			}
+		})(),
+	);
+
+	return new Response(null, {
+		status: 101,
+		headers: { "sec-websocket-protocol": "realtime" },
+		webSocket: pair[0],
+	} as ResponseInit);
+}
+
+/** workerd global, missing from Ploy's types. */
+declare const WebSocketPair: new () => [unknown, ServerSocket];

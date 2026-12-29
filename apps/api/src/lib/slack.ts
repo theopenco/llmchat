@@ -1,3 +1,5 @@
+import { assertSafeUrl } from "@/lib/safe-url";
+
 import type { Env } from "@/env";
 
 interface SlackEscalationInput {
@@ -45,8 +47,10 @@ export async function sendEscalationSlack(
 			conversationId,
 			dashboardUrl: env.vars.DASHBOARD_URL,
 		});
-		const res = await fetch(webhookUrl, {
+		const res = await fetch(assertSafeUrl(webhookUrl).toString(), {
 			method: "POST",
+			// A webhook has no reason to redirect; a 3xx counts as a failure.
+			redirect: "manual",
 			headers: { "content-type": "application/json" },
 			body: JSON.stringify({ text }),
 		});

@@ -76,6 +76,34 @@ const optionalEmail = z
 const MAX_MESSAGE_TEXT = 8_000;
 const MAX_MESSAGE_PARTS = 100;
 
+// Only the role and the text of a turn go on. Everything else a client can put
+// into a UIMessage steers our servers or the gateway: a file part is a URL that
+// gets fetched, a tool part a forged tool result or approval, and
+// providerMetadata becomes model options. The widget only ever types text.
+const chatMessage = z
+	.object({
+		id: z.string().max(128).optional(),
+		// system/admin/note are rejected as a 400 (HISTORY_ROLES, @llmchat/shared).
+		role: z.enum(HISTORY_ROLES),
+		parts: z
+			.array(
+				z.object({
+					type: z.string(),
+					text: z.string().max(MAX_MESSAGE_TEXT).optional(),
+				}),
+			)
+			.max(MAX_MESSAGE_PARTS)
+			.default([]),
+	})
+	.transform((m) => ({
+		...m,
+		parts: m.parts.flatMap((p) =>
+			p.type === "text" && p.text !== undefined
+				? [{ type: "text" as const, text: p.text }]
+				: [],
+		),
+	}));
+
 const chatBody = z.object({
 	projectKey: z.string().max(128),
 	clientId: z.string().max(128),
@@ -85,26 +113,7 @@ const chatBody = z.object({
 	// replying to. Bounded like every other public id; never trusted — resolved
 	// against the conversation below, and silently dropped when it doesn't belong.
 	replyToMessageId: z.string().max(128).optional(),
-	messages: z
-		// Role is allowlisted (HISTORY_ROLES, @llmchat/shared — system/admin/note
-		// rejected as a 400); the rest of the UIMessage shape (id/parts/…) passes
-		// through untouched for convertToModelMessages, bounded by the refine below.
-		.array(z.looseObject({ role: z.enum(HISTORY_ROLES) }))
-		.max(200)
-		.refine(
-			(msgs) =>
-				msgs.every((m) => {
-					const parts = (m as { parts?: unknown })?.parts;
-					if (parts === undefined) return true;
-					if (!Array.isArray(parts) || parts.length > MAX_MESSAGE_PARTS)
-						return false;
-					return parts.every((p) => {
-						const text = (p as { text?: unknown })?.text;
-						return typeof text !== "string" || text.length <= MAX_MESSAGE_TEXT;
-					});
-				}),
-			{ message: "message content exceeds the size limit" },
-		),
+	messages: z.array(chatMessage).max(200),
 });
 
 const escalateBody = z.object({

@@ -92,9 +92,8 @@ export function VoiceBudgetHint({
 			<p className="flex items-start gap-1.5 text-[11.5px] text-ck-faint">
 				<Mic className="mt-0.5 size-3 shrink-0" aria-hidden="true" />
 				<span>
-					Voice sessions deliver your project&apos;s prompt and sources to the
-					caller&apos;s browser; treat voice-enabled knowledge as
-					visitor-visible.
+					On a call the agent can say aloud anything in your project&apos;s
+					prompt and sources; treat voice-enabled knowledge as visitor-visible.
 				</span>
 			</p>
 		</div>

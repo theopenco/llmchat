@@ -57,6 +57,16 @@ describe("sendEscalationSlack", () => {
 		expect(body.text).toContain("conv_1");
 	});
 
+	it("never posts to an internal address", async () => {
+		vi.spyOn(console, "error").mockImplementation(() => {});
+		await sendEscalationSlack(
+			env,
+			{ name: "Acme", slackWebhookUrl: "http://169.254.169.254/" },
+			"conv_1",
+		);
+		expect(fetchMock).not.toHaveBeenCalled();
+	});
+
 	it("skips the POST when the webhook is unset or blank", async () => {
 		await sendEscalationSlack(
 			env,

@@ -37,9 +37,6 @@ function okSession() {
 	return {
 		url: "wss://gw/rt",
 		clientSecret: "ek",
-		model: "gpt-realtime",
-		instructions: "hi",
-		voice: "alloy",
 	};
 }
 
@@ -65,12 +62,10 @@ describe("VoiceCall error hints", () => {
 		expect(startMock).not.toHaveBeenCalled();
 	});
 
-	it("names the call limit on a 429 mint failure", async () => {
+	it("says voice is busy on a 429 mint failure", async () => {
 		requestVoiceSession.mockRejectedValue(new VoiceSessionError(429));
 		mount();
-		expect(
-			await screen.findByText(/call limit has been reached/i),
-		).toBeTruthy();
+		expect(await screen.findByText(/voice is busy right now/i)).toBeTruthy();
 		expect(screen.queryByText(/microphone/i)).toBeNull();
 	});
 
