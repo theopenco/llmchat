@@ -1,7 +1,7 @@
 import { LegalPage } from "@/components/LegalPage";
 import { pageMeta } from "@/lib/seo";
 
-const LAST_UPDATED = "June 19, 2026";
+const LAST_UPDATED = "December 25, 2026";
 
 export const metadata = pageMeta({
 	title: "Privacy Policy — Clanker Support",
@@ -136,7 +136,13 @@ export default function PrivacyPolicyPage() {
 					<strong>PostHog</strong> — product analytics (EU-hosted).
 				</li>
 				<li>
-					<strong>Resend</strong> — delivery of transactional and support email.
+					<strong>Ploy</strong> — sending, receiving, and forwarding
+					transactional and support email.
+				</li>
+				<li>
+					<strong>Resend</strong> — our previous email provider. It no longer
+					sends our email, but until we finish the move it still receives a copy
+					of email sent to our clankersupport.com addresses.
 				</li>
 				<li>
 					<strong>Stripe</strong> — payment processing for paid plans.
