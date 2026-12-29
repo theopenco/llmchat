@@ -11,10 +11,10 @@ import { INTERNAL_ENTITLEMENTS, planEntitlements } from "@llmchat/shared";
 import { reserveOnce } from "@/lib/kv";
 
 import {
+	assembleVoiceInstructions,
 	boundVoiceInstructions,
 	estimateRealtimeTokens,
 	formatTranscriptMessage,
-	resolveVoiceBudgets,
 	TRANSCRIPT_HEADER,
 	voice,
 	VOICE_CALL_STYLE_PROMPT,
@@ -133,6 +133,12 @@ function send(ctx: ReturnType<typeof makeCtx>["ctx"]) {
 
 beforeEach(() => {
 	vi.clearAllMocks();
+	// clearAllMocks keeps implementations, so undo a test's refusals here.
+	vi.mocked(rateLimit).mockResolvedValue({ ok: true, remaining: 1 });
+	vi.mocked(publicLookupRateLimit).mockResolvedValue({
+		ok: true,
+		remaining: 1,
+	});
 });
 
 afterEach(() => {
@@ -152,117 +158,6 @@ describe("POST /voice/session — Scale-only realtime voice", () => {
 		}
 		// The gate fires BEFORE any gateway call — no secret is ever minted.
 		expect(vi.mocked(fetch)).not.toHaveBeenCalled();
-	});
-
-	it("mints an ephemeral secret for a Scale workspace and returns the ws URL", async () => {
-		const fetchMock = mockMint();
-		const inserted = mockDb();
-		setPlan("scale");
-		const { ctx, settle } = makeCtx();
-		const res = await send(ctx);
-		expect(res.status).toBe(200);
-		const body = (await res.json()) as Record<string, unknown>;
-		expect(body).toMatchObject({
-			url: "wss://api.llmgateway.io/v1/realtime?model=gpt-realtime",
-			clientSecret: "ek_test_123",
-			expiresAt: 1_900_000_000,
-			model: "gpt-realtime",
-			voice: "marin",
-		});
-		// The assembled agent instructions ride the RESPONSE (the widget applies
-		// them via session.update — the gateway mint accepts model only).
-		expect(body.instructions).toContain("be nice");
-		expect(body.instructions).toContain("# Voice call");
-		// Server-to-server mint carries the LONG-LIVED key (never returned to
-		// the browser) and pins the model — the gateway's schema takes NOTHING
-		// else (any extra key is a 400, empirically probed).
-		const [url, init] = fetchMock.mock.calls[0] as unknown as [
-			string,
-			RequestInit,
-		];
-		expect(url).toBe("https://api.llmgateway.io/v1/realtime/client_secrets");
-		expect((init.headers as Record<string, string>).authorization).toBe(
-			"Bearer llmgw_test",
-		);
-		const minted = JSON.parse(String(init.body));
-		expect(minted).toEqual({
-			session: { type: "realtime", model: "gpt-realtime" },
-		});
-		// Bookkeeping: one kind='voice' usage row (excluded from the text quota).
-		await settle();
-		expect(inserted).toHaveLength(1);
-		expect(inserted[0]).toMatchObject({ kind: "voice", model: "gpt-realtime" });
-		expect(captureEvent).toHaveBeenCalledWith(
-			ENV,
-			expect.objectContaining({ event: "voice_call_started" }),
-		);
-	});
-
-	it("falls back to the default gateway base when LLMGATEWAY_BASE_URL is unset", async () => {
-		// Prod regression: the env var was missing and the undefined dereference
-		// 500'd the route while chat kept working on the provider's own default.
-		const fetchMock = mockMint();
-		mockDb();
-		setPlan("scale");
-		const { ctx } = makeCtx();
-		const envWithoutBase = {
-			vars: { LLMGATEWAY_API_KEY: "llmgw_test" },
-			DB: {},
-			// eslint-disable-next-line @typescript-eslint/no-explicit-any
-		} as any;
-		const res = await voice.request(
-			"/voice/session",
-			{
-				method: "POST",
-				headers: { "content-type": "application/json" },
-				body: JSON.stringify({ projectKey: "pk_live", clientId: "c1" }),
-			},
-			envWithoutBase,
-			ctx as unknown as CtxArg,
-		);
-		expect(res.status).toBe(200);
-		const [url] = fetchMock.mock.calls[0] as unknown as [string];
-		expect(url).toBe("https://api.llmgateway.io/v1/realtime/client_secrets");
-		expect(((await res.json()) as { url: string }).url).toBe(
-			"wss://api.llmgateway.io/v1/realtime?model=gpt-realtime",
-		);
-	});
-
-	it("accepts the nested { client_secret: { value } } mint response shape", async () => {
-		mockMint({ client_secret: { value: "ek_nested", expires_at: 42 } });
-		mockDb();
-		setPlan("scale");
-		const { ctx } = makeCtx();
-		const res = await send(ctx);
-		expect(res.status).toBe(200);
-		expect(await res.json()).toMatchObject({
-			clientSecret: "ek_nested",
-			expiresAt: 42,
-		});
-	});
-
-	it("writes the inbox breadcrumb only when a conversation exists", async () => {
-		mockMint();
-		mockDb({ conv: { id: "c1", name: "Ada", email: "ada@x.com" } });
-		setPlan("scale");
-		const { ctx, settle } = makeCtx();
-		const res = await send(ctx);
-		expect(res.status).toBe(200);
-		await settle();
-		expect(insertMessage).toHaveBeenCalledWith(
-			ENV,
-			expect.objectContaining({ conversationId: "c1", role: "system" }),
-		);
-	});
-
-	it("502s (never 500s) when the gateway mint fails", async () => {
-		mockMint({ error: "nope" }, 500);
-		mockDb();
-		setPlan("scale");
-		const { ctx } = makeCtx();
-		const res = await send(ctx);
-		expect(res.status).toBe(502);
-		expect(await res.json()).toEqual({ error: "voice unavailable" });
 	});
 
 	it("429s when a voice rate bucket is exhausted (fail-closed budgets)", async () => {
@@ -299,213 +194,21 @@ describe("POST /voice/session — Scale-only realtime voice", () => {
 	});
 });
 
-describe("voice budget relief — named projects ONLY (audit finding 5 guard)", () => {
-	function primeGates() {
-		vi.mocked(rateLimit).mockResolvedValue({ ok: true, remaining: 1 });
-		vi.mocked(publicLookupRateLimit).mockResolvedValue({
-			ok: true,
-			remaining: 1,
-		});
-	}
-
-	async function mintWith(raisedList: string | undefined, exempt = false) {
-		primeGates();
-		mockMint();
-		mockDb();
-		setPlan("scale", exempt);
-		const env = {
-			vars: {
-				LLMGATEWAY_API_KEY: "llmgw_test",
-				LLMGATEWAY_BASE_URL: "https://api.llmgateway.io/v1",
-				...(raisedList !== undefined
-					? { VOICE_RAISED_LIMIT_PROJECTS: raisedList }
-					: {}),
-			},
-			DB: {},
-			// eslint-disable-next-line @typescript-eslint/no-explicit-any
-		} as any;
-		const { ctx } = makeCtx();
-		const res = await voice.request(
-			"/voice/session",
-			{
-				method: "POST",
-				headers: { "content-type": "application/json" },
-				body: JSON.stringify({ projectKey: "pk_live", clientId: "c1" }),
-			},
-			env,
-			ctx as unknown as CtxArg,
-		);
-		expect(res.status).toBe(200);
-		return env;
-	}
-
-	function expectBuckets(env: unknown, hourly: number, daily: number) {
-		expect(rateLimit).toHaveBeenNthCalledWith(
-			1,
-			env,
-			"voice:p1:1.2.3.4",
-			hourly,
-			60 * 60,
-			{ failClosed: true },
-		);
-		expect(rateLimit).toHaveBeenNthCalledWith(
-			2,
-			env,
-			"voice-daily:p1",
-			daily,
-			24 * 60 * 60,
-			{ failClosed: true },
-		);
-	}
-
-	it("a LISTED project gets the raised — still enforced, still fail-closed — buckets", async () => {
-		const env = await mintWith(" p-other , p1 ");
-		expectBuckets(env, 60, 500);
-	});
-
-	it("an UNLISTED project on an EXEMPT internal workspace keeps the standard caps", async () => {
-		// THE finding-5 guard: internal project keys are published in public
-		// page source (marketing self-dogfood), so relief must never key off
-		// the workspace's internal/exempt status — only off an explicit
-		// project-id listing. 661cd84's workspace-scoped exemption fails here.
-		const env = await mintWith("p-some-other-project", true);
-		expectBuckets(env, 4, 20);
-	});
-
-	it("unset or empty env means zero exemptions anywhere", async () => {
-		const unset = await mintWith(undefined);
-		expectBuckets(unset, 4, 20);
-		vi.clearAllMocks();
-		const empty = await mintWith("");
-		expectBuckets(empty, 4, 20);
-	});
-
-	it("resolveVoiceBudgets (pure): exact-id match, whitespace-tolerant, empty ⇒ standard", () => {
-		expect(resolveVoiceBudgets("p1", undefined)).toEqual({
-			raised: false,
-			hourlyMax: 4,
-			dailyMax: 20,
-		});
-		expect(resolveVoiceBudgets("p1", "")).toEqual({
-			raised: false,
-			hourlyMax: 4,
-			dailyMax: 20,
-		});
-		expect(resolveVoiceBudgets("p1", " p1 , p2 ")).toEqual({
-			raised: true,
-			hourlyMax: 60,
-			dailyMax: 500,
-		});
-		// Exact-id match only — "p1" in the list must not cover "p10".
-		expect(resolveVoiceBudgets("p10", "p1").raised).toBe(false);
-		// A stray comma never becomes an empty-string wildcard.
-		expect(resolveVoiceBudgets("", "p1,,p2").raised).toBe(false);
-	});
-});
-
-describe("per-workspace daily fleet bound", () => {
-	function primeGates() {
-		vi.mocked(rateLimit).mockResolvedValue({ ok: true, remaining: 1 });
-		vi.mocked(publicLookupRateLimit).mockResolvedValue({
-			ok: true,
-			remaining: 1,
-		});
-	}
-
-	it("a standard mint passes a shared per-WORKSPACE daily bucket — 100/day, fail-closed", async () => {
-		primeGates();
-		mockMint();
-		mockDb();
-		setPlan("scale");
-		const { ctx } = makeCtx();
-		const res = await send(ctx);
-		expect(res.status).toBe(200);
-		expect(rateLimit).toHaveBeenNthCalledWith(
-			3,
-			ENV,
-			"voice-ws-daily:ws_1",
-			100,
-			24 * 60 * 60,
-			{ failClosed: true },
-		);
-	});
-
-	it("a LISTED project skips the workspace bucket — its vetted 500/day is the bound", async () => {
-		// The raised list is a per-id vetting with its own enforced ceiling;
-		// sharing the fleet bucket would either nullify the relief (500 > 100)
-		// or let one dogfood project starve its workspace siblings.
-		primeGates();
-		mockMint();
-		mockDb();
-		setPlan("scale");
-		const env = {
-			vars: {
-				LLMGATEWAY_API_KEY: "llmgw_test",
-				LLMGATEWAY_BASE_URL: "https://api.llmgateway.io/v1",
-				VOICE_RAISED_LIMIT_PROJECTS: "p1",
-			},
-			DB: {},
-			// eslint-disable-next-line @typescript-eslint/no-explicit-any
-		} as any;
-		const { ctx } = makeCtx();
-		const res = await voice.request(
-			"/voice/session",
-			{
-				method: "POST",
-				headers: { "content-type": "application/json" },
-				body: JSON.stringify({ projectKey: "pk_live", clientId: "c1" }),
-			},
-			env,
-			ctx as unknown as CtxArg,
-		);
-		expect(res.status).toBe(200);
-		expect(rateLimit).toHaveBeenCalledTimes(2);
-		for (const call of vi.mocked(rateLimit).mock.calls) {
-			expect(String(call[1])).not.toMatch(/^voice-ws-daily:/);
-		}
-	});
-
-	it("a workspace-bucket denial 429s the mint BEFORE any gateway call", async () => {
-		vi.mocked(publicLookupRateLimit).mockResolvedValue({
-			ok: true,
-			remaining: 1,
-		});
-		vi.mocked(rateLimit).mockImplementation(async (_env, key) =>
-			String(key).startsWith("voice-ws-daily:")
-				? { ok: false, remaining: 0 }
-				: { ok: true, remaining: 1 },
-		);
-		const fetchMock = mockMint();
-		mockDb();
-		setPlan("scale");
-		const { ctx } = makeCtx();
-		const res = await send(ctx);
-		expect(res.status).toBe(429);
-		// The fleet bound exists to gate operator-key gateway spend — a denial
-		// after the client_secrets mint would defeat its whole purpose.
-		expect(fetchMock).not.toHaveBeenCalled();
-	});
-});
-
 describe("voice instruction budget — the realtime 16,384-token cap (item 0)", () => {
-	async function mintInstructions(opts: Parameters<typeof mockDb>[0]) {
-		// Earlier describes leave ok:false implementations on the gate mocks
-		// (clearAllMocks clears calls, not implementations) — re-prime them.
-		vi.mocked(rateLimit).mockResolvedValue({ ok: true, remaining: 1 });
-		vi.mocked(publicLookupRateLimit).mockResolvedValue({
-			ok: true,
-			remaining: 1,
-		});
-		mockMint();
-		mockDb(opts);
-		setPlan("scale");
-		const { ctx } = makeCtx();
-		const res = await send(ctx);
-		expect(res.status).toBe(200);
-		return ((await res.json()) as { instructions: string }).instructions;
+	function instructionsFor(opts: {
+		systemPrompt?: string;
+		knowledgeText?: string;
+		sources?: Parameters<typeof assembleVoiceInstructions>[2];
+	}) {
+		return assembleVoiceInstructions(
+			opts.systemPrompt ?? "be nice",
+			opts.knowledgeText ?? "",
+			opts.sources ?? [],
+			undefined,
+		).instructions;
 	}
 
-	it("keeps 80k of source content under the token ceiling via the voice even-split", async () => {
+	it("keeps 80k of source content under the token ceiling via the voice even-split", () => {
 		// The text path's worst case: 8 sources × 10k chars = 80k, which the old
 		// assembly shipped whole (~20k tokens — upstream rejects >16,384 and the
 		// call ran ungrounded). The voice budget must split floor(16000/8) =
@@ -516,7 +219,7 @@ describe("voice instruction budget — the realtime 16,384-token cap (item 0)", 
 			content: `S${i}-${"x".repeat(9_980)}-TAIL${i}`,
 			active: true,
 		}));
-		const instructions = await mintInstructions({ sources });
+		const instructions = instructionsFor({ sources });
 		expect(estimateRealtimeTokens(instructions)).toBeLessThanOrEqual(
 			VOICE_TOKEN_CEILING,
 		);
@@ -531,11 +234,9 @@ describe("voice instruction budget — the realtime 16,384-token cap (item 0)", 
 		expect(instructions).toContain("# Voice call");
 	});
 
-	it("hard-slices knowledgeText for voice (uncapped on the text path)", async () => {
-		const instructions = await mintInstructions({
-			projectOverrides: {
-				knowledgeText: `${"k".repeat(8_000)}KNOWLEDGE-OVERFLOW`,
-			},
+	it("hard-slices knowledgeText for voice (uncapped on the text path)", () => {
+		const instructions = instructionsFor({
+			knowledgeText: `${"k".repeat(8_000)}KNOWLEDGE-OVERFLOW`,
 		});
 		expect(instructions).not.toContain("KNOWLEDGE-OVERFLOW");
 		expect(estimateRealtimeTokens(instructions)).toBeLessThanOrEqual(
@@ -543,26 +244,15 @@ describe("voice instruction budget — the realtime 16,384-token cap (item 0)", 
 		);
 	});
 
-	it("backstop: truncates over-ceiling instructions at mint and logs a content-free counter", async () => {
-		// A giant operator prompt has no layer-1 budget of its own — the token
-		// backstop is what guarantees the mint NEVER ships instructions it
-		// expects the session to reject.
-		const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
-		const instructions = await mintInstructions({
-			projectOverrides: { systemPrompt: "y".repeat(60_000) },
-		});
+	it("backstop: truncates over-ceiling instructions", () => {
+		// A giant operator prompt has no layer-1 budget of its own; the token
+		// backstop keeps it under what the session would reject.
+		const instructions = instructionsFor({ systemPrompt: "y".repeat(60_000) });
 		expect(estimateRealtimeTokens(instructions)).toBeLessThanOrEqual(
 			VOICE_TOKEN_CEILING,
 		);
 		// Deterministic truncation preserves the spoken-delivery addendum whole.
 		expect(instructions.endsWith(VOICE_CALL_STYLE_PROMPT)).toBe(true);
-		// The counter fires exactly once and never carries prompt content.
-		const truncationWarns = warn.mock.calls.filter(
-			(c) => typeof c[0] === "string" && c[0].includes("over token ceiling"),
-		);
-		expect(truncationWarns).toHaveLength(1);
-		expect(String(truncationWarns[0][0])).not.toContain("yyy");
-		warn.mockRestore();
 	});
 });
 

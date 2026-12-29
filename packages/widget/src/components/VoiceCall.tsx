@@ -27,7 +27,7 @@ function failureHint(err: unknown): string {
 			return "Voice calls aren't available on this plan.";
 		}
 		if (err.status === 429) {
-			return "The call limit has been reached — please try again later, or keep chatting below.";
+			return "Voice is busy right now. Please try again later, or keep chatting below.";
 		}
 		return "The voice service is unavailable right now. Please try again later, or keep chatting below.";
 	}

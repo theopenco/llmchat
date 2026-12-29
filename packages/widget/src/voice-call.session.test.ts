@@ -26,9 +26,6 @@ describe("requestVoiceSession", () => {
 			jsonResponse(200, {
 				url: "wss://gw.example/rt",
 				clientSecret: "ek_secret",
-				model: "gpt-realtime",
-				instructions: "Be helpful.",
-				voice: "alloy",
 			}),
 		);
 
@@ -40,9 +37,6 @@ describe("requestVoiceSession", () => {
 		expect(session).toEqual({
 			url: "wss://gw.example/rt",
 			clientSecret: "ek_secret",
-			model: "gpt-realtime",
-			instructions: "Be helpful.",
-			voice: "alloy",
 		});
 
 		expect(fetchMock).toHaveBeenCalledTimes(1);
@@ -57,25 +51,6 @@ describe("requestVoiceSession", () => {
 			projectKey: "pk_1",
 			clientId: "c_1",
 		});
-	});
-
-	it("defaults the optional fields to empty strings when the body omits them", async () => {
-		vi.spyOn(globalThis, "fetch").mockResolvedValue(
-			jsonResponse(200, { url: "wss://gw/rt", clientSecret: "ek" }),
-		);
-
-		const session = await requestVoiceSession("https://api.example", {
-			projectKey: "pk",
-			clientId: "c",
-		});
-
-		expect(session.url).toBe("wss://gw/rt");
-		expect(session.clientSecret).toBe("ek");
-		// A gateway that returns these as null/absent must not surface `undefined`
-		// or a stringified null into the session.update payload.
-		expect(session.model).toBe("");
-		expect(session.instructions).toBe("");
-		expect(session.voice).toBe("");
 	});
 
 	it.each([402, 429, 502])(

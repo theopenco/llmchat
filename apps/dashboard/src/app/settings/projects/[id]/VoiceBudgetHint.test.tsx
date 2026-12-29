@@ -16,7 +16,7 @@ vi.mock("@/lib/billing", () => ({ fetchUsage: vi.fn() }));
 
 const CEILING = 12_288;
 const DISCLOSURE =
-	/Voice sessions deliver your project's prompt and sources to the caller's browser; treat voice-enabled knowledge as visitor-visible\./;
+	/On a call the agent can say aloud anything in your project's prompt and sources; treat voice-enabled knowledge as visitor-visible\./;
 
 function mockEntitled(voiceCalls: boolean) {
 	vi.mocked(fetchUsage).mockResolvedValue({

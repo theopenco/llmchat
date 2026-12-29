@@ -117,6 +117,7 @@ CORS is tiered: `/v1/*` is open (`*`) for public widget embeds; `/api/*` is pinn
 
 - **Public widget** (`/v1/*`, unauthenticated, gated by per-project public key + rate limiting):
   - `POST /v1/chat` — streams a UI message stream from the LLM to the embedded widget.
+  - `POST /v1/voice/session` — checks plan and limits, returns a one-time ticket; `GET /v1/voice/call` (WebSocket) relays the call to LLM Gateway. The api sets the whole realtime session, the browser may only send audio (`lib/voice-relay.ts`).
   - `POST /v1/escalate` — flips the conversation to escalated; emails `project.notifyEmail` (Reply-To `reply+<inboundEmailLocal>@<INBOUND_EMAIL_DOMAIN>`) and posts to `project.slackWebhookUrl`.
   - `GET /v1/messages` — polls the conversation's messages (own messages only) so operator replies show up in the widget.
   - `POST /v1/rating` — per-assistant-message thumbs up/down. `POST /v1/csat` — 1–5 conversation rating. `GET /v1/config/:key` — public widget branding config.
@@ -239,7 +240,8 @@ Event names live in `@llmchat/shared` (`ANALYTICS_EVENTS`, object-action / lower
 - The Ploy `db:` binding is the only database; the `state:` binding is for ephemeral data (rate limits, caches), not source-of-truth.
 - Resource names (right-hand side of binding maps) must be lowercase + underscores (e.g. `llmchat_db`, not `llmchat-db`). Ploy validation rejects hyphens.
 - Async/side-effect work in the api (DB writes after streaming, email, Slack, Discord, metering, analytics, summaries) runs inside `c.executionCtx.waitUntil(...)`. The only scheduled work is the traffic-report cron (`cron:` block in `apps/api/ploy.yaml` → the `scheduled` handler in `src/index.ts`); there are no queue/workflow handlers.
-- **Voice actions rail:** any future action/tool execution on voice calls must proxy through the server-side integration layer (OTP possession-proof + audit trail — the #128/#131 rails), NEVER realtime-native client-executed tools: the visitor holds the realtime socket, so anything client-executed is visitor-controlled.
+- **User-supplied URLs:** fetch them only through `safeFetch`/`assertSafeUrl` (`apps/api/src/lib/safe-url.ts`), which refuse private, loopback, link-local and internal addresses, also after redirects.
+- **Voice actions rail:** any future action/tool execution on voice calls must proxy through the server-side integration layer (OTP possession-proof + audit trail — the #128/#131 rails), NEVER realtime-native client-executed tools: anything client-executed is visitor-controlled.
 - **Drizzle preview-safety (the #167 correction):** drizzle `.default()`/`.$defaultFn()` does NOT omit the column from generated INSERTs — every generated INSERT names every declared column (probed empirically on drizzle-orm 0.45.2), so declaring a new column in `schema.ts` breaks INSERTs on preview DBs, which skip migrations. For preview-safe columns, use the `user.role` pattern (column absent from the drizzle table, referenced only via explicit `sql` projections) until prod has the migration.
 
 ## Commit workflow

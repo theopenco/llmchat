@@ -27,7 +27,7 @@ import { search } from "@/routes/search";
 import { sources } from "@/routes/sources";
 import { systemPrompts } from "@/routes/system-prompts";
 import { tags } from "@/routes/tags";
-import { voice } from "@/routes/voice";
+import { voice, voiceCall } from "@/routes/voice";
 import { widgetAsset } from "@/routes/widget-asset";
 import { widgetConfig } from "@/routes/widget-config";
 import { widgetCsat } from "@/routes/widget-csat";
@@ -64,6 +64,9 @@ app.use(
 		credentials: true,
 	}),
 );
+
+// Before the CORS middleware on purpose, see voiceCall.
+app.get("/v1/voice/call", voiceCall);
 
 // Public widget endpoints: allow ALL origins, unconditionally. The widget is a
 // public embed that must load on any customer site, and these routes are
